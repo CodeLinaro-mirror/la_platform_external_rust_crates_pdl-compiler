@@ -14,7 +14,7 @@ new file mode 100644
 index 0000000..bb0932c
 --- /dev/null
 +++ b/scripts/Android.bp
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,58 @@
 +// Python generator.
 +python_binary_host {
 +    name: "pdl_python_generator",
@@ -25,6 +25,11 @@ index 0000000..bb0932c
 +        "pdl/core.py",
 +        "pdl/utils.py",
 +    ],
++    version: {
++        py3: {
++            embedded_launcher: true,
++        },
++    },
 +}
 +
 +// C++ generator.
@@ -37,6 +42,11 @@ index 0000000..bb0932c
 +        "pdl/core.py",
 +        "pdl/utils.py",
 +    ],
++    version: {
++        py3: {
++            embedded_launcher: true,
++        },
++    },
 +}
 +
 +// C++ test generator.
@@ -49,6 +59,11 @@ index 0000000..bb0932c
 +        "pdl/core.py",
 +        "pdl/utils.py",
 +    ],
++    version: {
++        py3: {
++            embedded_launcher: true,
++        },
++    },
 +}
 +
 +// C++ packet runtime.
@@ -58,6 +73,6 @@ index 0000000..bb0932c
 +    host_supported: true,
 +    vendor_available: true,
 +}
--- 
+--
 2.41.0.487.g6d72f3e995-goog
 
