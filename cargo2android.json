@@ -1,0 +1,4 @@
+{
+    "run": true,
+    "add-toplevel-block": "cargo2android_toplevel.bp"
+}

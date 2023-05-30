@@ -1,0 +1,19 @@
+name: "pdl-compiler"
+description: "Parser and serializer generator for protocol binary packets"
+third_party {
+  url {
+    type: HOMEPAGE
+    value: "https://crates.io/crates/pdl-compiler"
+  }
+  url {
+    type: ARCHIVE
+    value: "https://static.crates.io/crates/pdl-compiler/pdl-compiler-0.1.1.crate"
+  }
+  version: "0.1.1"
+  license_type: NOTICE
+  last_upgrade_date {
+    year: 2023
+    month: 5
+    day: 24
+  }
+}
