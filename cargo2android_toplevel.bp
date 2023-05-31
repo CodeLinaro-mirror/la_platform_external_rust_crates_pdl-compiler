@@ -4,6 +4,7 @@ genrule_defaults {
     cmd: "$(location :pdlc) --output-format rust $(in) > $(out)",
     tools: [":pdlc"],
     defaults_visibility: [
+        "//system/nfc/src",
         "//external/uwb/src",
         "//packages/modules/Bluetooth:__subpackages__",
     ],
