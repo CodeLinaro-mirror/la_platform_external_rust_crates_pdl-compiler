@@ -1,3 +1,7 @@
+# This project was upgraded with external_updater.
+# Usage: tools/external_updater/updater.sh update rust/crates/pdl-compiler
+# For more info, check https://cs.android.com/android/platform/superproject/+/master:tools/external_updater/README.md
+
 name: "pdl-compiler"
 description: "Parser and serializer generator for protocol binary packets"
 third_party {
@@ -7,13 +11,13 @@ third_party {
   }
   url {
     type: ARCHIVE
-    value: "https://static.crates.io/crates/pdl-compiler/pdl-compiler-0.1.1.crate"
+    value: "https://static.crates.io/crates/pdl-compiler/pdl-compiler-0.1.2.crate"
   }
-  version: "0.1.1"
+  version: "0.1.2"
   license_type: NOTICE
   last_upgrade_date {
     year: 2023
-    month: 5
-    day: 24
+    month: 6
+    day: 20
   }
 }
