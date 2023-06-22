@@ -92,7 +92,7 @@ fn generate_packet_size_getter<'a>(
     let mut dynamic_widths = Vec::new();
 
     for field in fields {
-        if let Some(width) = field.annot.static_() {
+        if let Some(width) = scope.get_field_width(field, false) {
             constant_width += width;
             continue;
         }
@@ -125,10 +125,10 @@ fn generate_packet_size_getter<'a>(
                             self.#id.iter().map(|elem| elem.get_size()).sum::<usize>()
                         }
                     }
-                    Some(analyzer_ast::Decl {
-                        desc: ast::DeclDesc::Enum { width, .. }, ..
-                    }) => {
-                        let width = syn::Index::from(width / 8);
+                    Some(analyzer_ast::Decl { desc: ast::DeclDesc::Enum { .. }, .. }) => {
+                        let width = syn::Index::from(
+                            scope.get_decl_width(decl.unwrap(), false).unwrap() / 8,
+                        );
                         let mul_width = (width.index > 1).then(|| quote!(* #width));
                         quote! {
                             self.#id.len() #mul_width
@@ -1012,7 +1012,6 @@ mod tests {
     use crate::ast;
     use crate::parser::parse_inline;
     use crate::test_utils::{assert_snapshot_eq, format_rust};
-    use googletest::prelude::{elements_are, eq, expect_that};
     use paste::paste;
 
     /// Parse a string fragment as a PDL file.
@@ -1027,8 +1026,16 @@ mod tests {
         analyzer::analyze(&file).expect("analyzer error")
     }
 
-    #[googletest::test]
-    fn test_find_constrained_parent_fields() -> googletest::Result<()> {
+    #[track_caller]
+    fn assert_iter_eq<T: std::cmp::PartialEq + std::fmt::Debug>(
+        left: impl IntoIterator<Item = T>,
+        right: impl IntoIterator<Item = T>,
+    ) {
+        assert_eq!(left.into_iter().collect::<Vec<T>>(), right.into_iter().collect::<Vec<T>>());
+    }
+
+    #[test]
+    fn test_find_constrained_parent_fields() {
         let code = "
               little_endian_packets
               packet Parent {
@@ -1051,17 +1058,12 @@ mod tests {
             ";
         let file = parse_str(code);
         let scope = lint::Scope::new(&file);
-        let find_fields = |id| {
-            find_constrained_parent_fields(&scope, id)
-                .map(|field| field.id().unwrap())
-                .collect::<Vec<_>>()
-        };
-
-        expect_that!(find_fields("Parent"), elements_are![]);
-        expect_that!(find_fields("Child"), elements_are![eq("b"), eq("c")]);
-        expect_that!(find_fields("GrandChild"), elements_are![eq("c")]);
-        expect_that!(find_fields("GrandGrandChild"), elements_are![]);
-        Ok(())
+        let find_fields =
+            |id| find_constrained_parent_fields(&scope, id).map(|field| field.id().unwrap());
+        assert_iter_eq(find_fields("Parent"), vec![]);
+        assert_iter_eq(find_fields("Child"), vec!["b", "c"]);
+        assert_iter_eq(find_fields("GrandChild"), vec!["c"]);
+        assert_iter_eq(find_fields("GrandGrandChild"), vec![]);
     }
 
     /// Create a unit test for the given PDL `code`.

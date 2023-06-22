@@ -26,7 +26,7 @@ pub mod ast {
     use serde::Serialize;
 
     /// Field and declaration size information.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy)]
     #[allow(unused)]
     pub enum Size {
         /// Constant size in bits.
@@ -50,7 +50,7 @@ pub mod ast {
     #[derive(Debug, Serialize, Default, Clone, PartialEq)]
     pub struct Annotation;
 
-    #[derive(Default, Debug, Clone, PartialEq, Eq)]
+    #[derive(Default, Debug, Clone)]
     pub struct FieldAnnotation {
         // Size of field.
         pub size: Size,
@@ -59,13 +59,19 @@ pub mod ast {
         pub padded_size: Option<usize>,
     }
 
-    #[derive(Default, Debug, Clone, PartialEq, Eq)]
+    #[derive(Default, Debug, Clone)]
     pub struct DeclAnnotation {
         // Size computed excluding the payload.
         pub size: Size,
         // Payload size, or Static(0) if the declaration does not
         // have a payload.
         pub payload_size: Size,
+    }
+
+    impl FieldAnnotation {
+        pub fn new(size: Size) -> Self {
+            FieldAnnotation { size, padded_size: None }
+        }
     }
 
     impl std::ops::Add for Size {
@@ -97,36 +103,6 @@ pub mod ast {
                 Size::Unknown => Size::Unknown,
                 Size::Dynamic => Size::Dynamic,
                 Size::Static(lhs) => Size::Static(lhs * rhs),
-            }
-        }
-    }
-
-    impl Size {
-        // Returns the width if the size is static.
-        pub fn static_(&self) -> Option<usize> {
-            match self {
-                Size::Static(size) => Some(*size),
-                Size::Dynamic | Size::Unknown => None,
-            }
-        }
-    }
-
-    impl DeclAnnotation {
-        pub fn total_size(&self) -> Size {
-            self.size + self.payload_size
-        }
-    }
-
-    impl FieldAnnotation {
-        pub fn new(size: Size) -> Self {
-            FieldAnnotation { size, padded_size: None }
-        }
-
-        // Returns the field width or padded width if static.
-        pub fn static_(&self) -> Option<usize> {
-            match self.padded_size {
-                Some(padding) => Some(8 * padding),
-                None => self.size.static_(),
             }
         }
     }
@@ -1306,19 +1282,8 @@ fn compute_field_sizes(file: &parser_ast::File) -> ast::File {
         scope: &HashMap<String, ast::DeclAnnotation>,
     ) -> ast::Decl {
         // Annotate the declaration fields.
-        // Add the padding information to the fields in the same pass.
         let mut decl = decl.annotate(Default::default(), |fields| {
-            let mut fields: Vec<_> =
-                fields.iter().map(|field| annotate_field(decl, field, scope)).collect();
-            let mut padding = None;
-            for field in fields.iter_mut().rev() {
-                field.annot.padded_size = padding;
-                padding = match &field.desc {
-                    FieldDesc::Padding { size } => Some(*size),
-                    _ => None,
-                };
-            }
-            fields
+            fields.iter().map(|field| annotate_field(decl, field, scope)).collect()
         });
 
         // Compute the declaration annotation.
@@ -1337,30 +1302,22 @@ fn compute_field_sizes(file: &parser_ast::File) -> ast::File {
                         FieldDesc::Payload { .. } | FieldDesc::Body { .. } => {
                             payload_size = field.annot.size
                         }
-                        _ => {
-                            size = size
-                                + match field.annot.padded_size {
-                                    Some(padding) => ast::Size::Static(8 * padding),
-                                    None => field.annot.size,
-                                }
-                        }
+                        _ => size = size + field.annot.size,
                     }
                 }
                 ast::DeclAnnotation { size, payload_size }
             }
             DeclDesc::Enum { width, .. }
             | DeclDesc::Checksum { width, .. }
-            | DeclDesc::CustomField { width: Some(width), .. } => ast::DeclAnnotation {
-                size: ast::Size::Static(*width),
-                payload_size: ast::Size::Static(0),
-            },
-            DeclDesc::CustomField { width: None, .. } => {
-                ast::DeclAnnotation { size: ast::Size::Dynamic, payload_size: ast::Size::Static(0) }
+            | DeclDesc::CustomField { width: Some(width), .. } => {
+                ast::DeclAnnotation { size: ast::Size::Static(*width), ..decl.annot }
             }
-            DeclDesc::Test { .. } => ast::DeclAnnotation {
-                size: ast::Size::Static(0),
-                payload_size: ast::Size::Static(0),
-            },
+            DeclDesc::CustomField { width: None, .. } => {
+                ast::DeclAnnotation { size: ast::Size::Dynamic, ..decl.annot }
+            }
+            DeclDesc::Test { .. } => {
+                ast::DeclAnnotation { size: ast::Size::Static(0), ..decl.annot }
+            }
         };
         decl
     }
@@ -1450,6 +1407,28 @@ fn compute_field_sizes(file: &parser_ast::File) -> ast::File {
     }
 }
 
+/// Inline padding fields.
+/// The padding information is added directly to the targeted fields.
+fn inline_paddings(file: &mut ast::File) {
+    for decl in file.declarations.iter_mut() {
+        match &mut decl.desc {
+            DeclDesc::Struct { fields, .. }
+            | DeclDesc::Packet { fields, .. }
+            | DeclDesc::Group { fields, .. } => {
+                let mut padding = None;
+                for field in fields.iter_mut().rev() {
+                    field.annot.padded_size = padding;
+                    padding = match &field.desc {
+                        FieldDesc::Padding { size } => Some(*size),
+                        _ => None,
+                    };
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
 /// Inline group fields and remove group declarations.
 fn inline_groups(file: &mut ast::File) -> Result<(), Diagnostics> {
     fn inline_fields<'a>(
@@ -1530,6 +1509,7 @@ pub fn analyze(file: &parser_ast::File) -> Result<ast::File, Diagnostics> {
     check_padding_fields(file)?;
     check_checksum_fields(file, &scope)?;
     let mut file = compute_field_sizes(file);
+    inline_paddings(&mut file);
     inline_groups(&mut file)?;
     Ok(file)
 }
@@ -1540,8 +1520,6 @@ mod test {
     use crate::ast::*;
     use crate::parser::parse_inline;
     use codespan_reporting::term::termcolor;
-
-    use googletest::prelude::{assert_that, eq};
 
     macro_rules! raises {
         ($code:ident, $text:literal) => {{
@@ -2553,521 +2531,6 @@ mod test {
             X = 101,
         }
         "#
-        );
-    }
-
-    use analyzer::ast::Size;
-    use Size::*;
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct Annotations {
-        size: Size,
-        payload_size: Size,
-        fields: Vec<Size>,
-    }
-
-    fn annotations(text: &str) -> Vec<Annotations> {
-        let mut db = SourceDatabase::new();
-        let file =
-            parse_inline(&mut db, "stdin".to_owned(), text.to_owned()).expect("parsing failure");
-        let file = analyzer::analyze(&file).expect("analyzer failure");
-        file.declarations
-            .iter()
-            .map(|decl| Annotations {
-                size: decl.annot.size,
-                payload_size: decl.annot.payload_size,
-                fields: decl.fields().map(|field| field.annot.size).collect(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn test_bitfield_annotations() {
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        enum E : 6 { X=0, Y=1 }
-        packet A {
-            a : 14,
-            b : E,
-            _reserved_ : 3,
-            _fixed_ = 3 : 4,
-            _fixed_ = X : E,
-            _size_(_payload_) : 7,
-            _payload_,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations { size: Static(6), payload_size: Static(0), fields: vec![] },
-                Annotations {
-                    size: Static(40),
-                    payload_size: Dynamic,
-                    fields: vec![
-                        Static(14),
-                        Static(6),
-                        Static(3),
-                        Static(4),
-                        Static(6),
-                        Static(7),
-                        Dynamic
-                    ]
-                },
-            ])
-        )
-    }
-
-    #[test]
-    fn test_typedef_annotations() {
-        // Struct with constant size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S {
-            a: 8[4],
-        }
-        packet A {
-            a: 16,
-            s: S,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations { size: Static(32), payload_size: Static(0), fields: vec![Static(32)] },
-                Annotations {
-                    size: Static(48),
-                    payload_size: Static(0),
-                    fields: vec![Static(16), Static(32)]
-                },
-            ])
-        );
-
-        // Struct with dynamic size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S {
-            _size_ (a) : 8,
-            a: 8[],
-        }
-        packet A {
-            a: 16,
-            s: S,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(16), Dynamic]
-                },
-            ])
-        );
-
-        // Struct with unknown size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S {
-            a: 8[],
-        }
-        packet A {
-            a: 16,
-            s: S,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations { size: Unknown, payload_size: Static(0), fields: vec![Unknown] },
-                Annotations {
-                    size: Unknown,
-                    payload_size: Static(0),
-                    fields: vec![Static(16), Unknown]
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn test_array_annotations() {
-        // Array with constant size element and constant count.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        enum E : 8 { X=0, Y=1 }
-        packet A {
-            a: E[8],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations { size: Static(8), payload_size: Static(0), fields: vec![] },
-                Annotations { size: Static(64), payload_size: Static(0), fields: vec![Static(64)] },
-            ])
-        );
-
-        // Array with dynamic size element and constant count.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { _size_(a): 8, a: 8[] }
-        packet A {
-            a: S[8],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-                Annotations { size: Dynamic, payload_size: Static(0), fields: vec![Dynamic] },
-            ])
-        );
-
-        // Array with constant size element and dynamic size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { a: 7, _reserved_: 1 }
-        packet A {
-            _size_ (a) : 8,
-            a: S[],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Static(8),
-                    payload_size: Static(0),
-                    fields: vec![Static(7), Static(1)]
-                },
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-            ])
-        );
-
-        // Array with dynamic size element and dynamic size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { _size_(a): 8, a: 8[] }
-        packet A {
-            _size_ (a) : 8,
-            a: S[],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-            ])
-        );
-
-        // Array with constant size element and dynamic count.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { a: 7, _reserved_: 1 }
-        packet A {
-            _count_ (a) : 8,
-            a: S[],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Static(8),
-                    payload_size: Static(0),
-                    fields: vec![Static(7), Static(1)]
-                },
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-            ])
-        );
-
-        // Array with dynamic size element and dynamic count.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { _size_(a): 8, a: 8[] }
-        packet A {
-            _count_ (a) : 8,
-            a: S[],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-            ])
-        );
-
-        // Array with constant size element and unknown size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { a: 7, _fixed_ = 1 : 1 }
-        packet A {
-            a: S[],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Static(8),
-                    payload_size: Static(0),
-                    fields: vec![Static(7), Static(1)]
-                },
-                Annotations { size: Unknown, payload_size: Static(0), fields: vec![Unknown] },
-            ])
-        );
-
-        // Array with dynamic size element and unknown size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S { _size_(a): 8, a: 8[] }
-        packet A {
-            a: S[],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(8), Dynamic]
-                },
-                Annotations { size: Unknown, payload_size: Static(0), fields: vec![Unknown] },
-            ])
-        );
-
-        // Array with padded size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        struct S {
-            _count_(a): 40,
-            a: 16[],
-        }
-        packet A {
-            a: S[],
-            _padding_ [128],
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Static(0),
-                    fields: vec![Static(40), Dynamic]
-                },
-                Annotations {
-                    size: Static(1024),
-                    payload_size: Static(0),
-                    fields: vec![Unknown, Static(0)]
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn test_payload_annotations() {
-        // Payload with dynamic size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            _size_(_payload_) : 8,
-            _payload_
-        }
-        "#
-            ),
-            eq(vec![Annotations {
-                size: Static(8),
-                payload_size: Dynamic,
-                fields: vec![Static(8), Dynamic]
-            },])
-        );
-
-        // Payload with unknown size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            a : 8,
-            _payload_
-        }
-        "#
-            ),
-            eq(vec![Annotations {
-                size: Static(8),
-                payload_size: Unknown,
-                fields: vec![Static(8), Unknown]
-            },])
-        );
-    }
-
-    #[test]
-    fn test_body_annotations() {
-        // Body with dynamic size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            _size_(_body_) : 8,
-            _body_
-        }
-        "#
-            ),
-            eq(vec![Annotations {
-                size: Static(8),
-                payload_size: Dynamic,
-                fields: vec![Static(8), Dynamic]
-            },])
-        );
-
-        // Body with unknown size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            a : 8,
-            _body_
-        }
-        "#
-            ),
-            eq(vec![Annotations {
-                size: Static(8),
-                payload_size: Unknown,
-                fields: vec![Static(8), Unknown]
-            },])
-        );
-    }
-
-    #[test]
-    fn test_decl_annotations() {
-        // Test parent with constant size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            a: 2,
-            _reserved_: 6,
-            _payload_
-        }
-        packet B : A {
-            b: 8,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Static(8),
-                    payload_size: Unknown,
-                    fields: vec![Static(2), Static(6), Unknown]
-                },
-                Annotations { size: Static(16), payload_size: Static(0), fields: vec![Static(8)] },
-            ])
-        );
-
-        // Test parent with dynamic size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            _size_(a) : 8,
-            a: 8[],
-            _size_(_payload_) : 8,
-            _payload_
-        }
-        packet B : A {
-            b: 8,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Dynamic,
-                    payload_size: Dynamic,
-                    fields: vec![Static(8), Dynamic, Static(8), Dynamic]
-                },
-                Annotations { size: Dynamic, payload_size: Static(0), fields: vec![Static(8)] },
-            ])
-        );
-
-        // Test parent with unknown size.
-        assert_that!(
-            annotations(
-                r#"
-        little_endian_packets
-        packet A {
-            _size_(_payload_) : 8,
-            a: 8[],
-            _payload_
-        }
-        packet B : A {
-            b: 8,
-        }
-        "#
-            ),
-            eq(vec![
-                Annotations {
-                    size: Unknown,
-                    payload_size: Dynamic,
-                    fields: vec![Static(8), Unknown, Dynamic]
-                },
-                Annotations { size: Unknown, payload_size: Static(0), fields: vec![Static(8)] },
-            ])
         );
     }
 
