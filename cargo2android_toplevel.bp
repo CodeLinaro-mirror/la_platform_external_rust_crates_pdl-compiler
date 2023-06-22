@@ -121,6 +121,7 @@ rust_test_host {
         "libargh",
         "libcodespan_reporting",
         "libheck",
+        "libpdl_compiler",
         "libpest",
         "libprettyplease",
         "libproc_macro2",
@@ -297,7 +298,7 @@ genrule {
         "tests/canonical/le_test_file.pdl",
     ],
     out: [
-        "le_pdl_test.py",
+        "le_backend.py",
     ],
 }
 
@@ -317,7 +318,7 @@ genrule {
         ":pdl_be_test_file",
     ],
     out: [
-        "be_pdl_test.py",
+        "be_backend.py",
     ],
 }
 
