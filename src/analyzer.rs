@@ -190,6 +190,7 @@ pub enum ErrorCode {
     DuplicateTagRange = 41,
     E42 = 42,
     E43 = 43,
+    DuplicateDefaultTag = 44,
 }
 
 impl From<ErrorCode> for String {
@@ -205,8 +206,10 @@ pub struct Diagnostics {
 }
 
 /// Gather information about the full AST.
-#[derive(Debug, Default)]
-pub struct Scope<'d, A: Annotation> {
+#[derive(Debug)]
+pub struct Scope<'d, A: Annotation = ast::Annotation> {
+    /// Reference to the source file.
+    pub file: &'d crate::ast::File<A>,
     /// Collection of Group, Packet, Enum, Struct, Checksum, and CustomField
     /// declarations.
     pub typedef: HashMap<String, &'d crate::ast::Decl<A>>,
@@ -245,7 +248,7 @@ impl Diagnostics {
 impl<'d, A: Annotation + Default> Scope<'d, A> {
     pub fn new(file: &'d crate::ast::File<A>) -> Result<Scope<'d, A>, Diagnostics> {
         // Gather top-level declarations.
-        let mut scope: Scope<A> = Default::default();
+        let mut scope: Scope<A> = Scope { file, typedef: Default::default() };
         let mut diagnostics: Diagnostics = Default::default();
         for decl in &file.declarations {
             if let Some(id) = decl.id() {
@@ -277,6 +280,14 @@ impl<'d, A: Annotation + Default> Scope<'d, A> {
         }
     }
 
+    /// Iterate over the child declarations of the selected declaration.
+    pub fn iter_children<'s>(
+        &'s self,
+        decl: &'d crate::ast::Decl<A>,
+    ) -> impl Iterator<Item = &'d crate::ast::Decl<A>> + 's {
+        self.file.iter_children(decl)
+    }
+
     /// Return the parent declaration of the selected declaration,
     /// if it has one.
     pub fn get_parent(&self, decl: &crate::ast::Decl<A>) -> Option<&'d crate::ast::Decl<A>> {
@@ -291,6 +302,15 @@ impl<'d, A: Annotation + Default> Scope<'d, A> {
         std::iter::successors(self.get_parent(decl), |decl| self.get_parent(decl))
     }
 
+    /// Iterate over the parent declarations of the selected declaration,
+    /// including the current declaration.
+    pub fn iter_parents_and_self<'s>(
+        &'s self,
+        decl: &'d crate::ast::Decl<A>,
+    ) -> impl Iterator<Item = &'d Decl<A>> + 's {
+        std::iter::successors(Some(decl), |decl| self.get_parent(decl))
+    }
+
     /// Iterate over the declaration and its parent's fields.
     pub fn iter_fields<'s>(
         &'s self,
@@ -299,11 +319,27 @@ impl<'d, A: Annotation + Default> Scope<'d, A> {
         std::iter::successors(Some(decl), |decl| self.get_parent(decl)).flat_map(Decl::fields)
     }
 
+    /// Iterate over the declaration parent's fields.
+    pub fn iter_parent_fields<'s>(
+        &'s self,
+        decl: &'d crate::ast::Decl<A>,
+    ) -> impl Iterator<Item = &'d crate::ast::Field<A>> + 's {
+        std::iter::successors(self.get_parent(decl), |decl| self.get_parent(decl))
+            .flat_map(Decl::fields)
+    }
+
+    /// Iterate over the declaration and its parent's constraints.
+    pub fn iter_constraints<'s>(
+        &'s self,
+        decl: &'d crate::ast::Decl<A>,
+    ) -> impl Iterator<Item = &'d Constraint> + 's {
+        std::iter::successors(Some(decl), |decl| self.get_parent(decl)).flat_map(Decl::constraints)
+    }
+
     /// Return the type declaration for the selected field, if applicable.
-    #[allow(dead_code)]
-    pub fn get_declaration(
+    pub fn get_type_declaration(
         &self,
-        field: &'d crate::ast::Field<A>,
+        field: &crate::ast::Field<A>,
     ) -> Option<&'d crate::ast::Decl<A>> {
         match &field.desc {
             FieldDesc::Checksum { .. }
@@ -321,6 +357,24 @@ impl<'d, A: Annotation + Default> Scope<'d, A> {
             FieldDesc::FixedEnum { enum_id: type_id, .. }
             | FieldDesc::Array { type_id: Some(type_id), .. }
             | FieldDesc::Typedef { type_id, .. } => self.typedef.get(type_id).cloned(),
+        }
+    }
+
+    /// Test if the selected field is a bit-field.
+    pub fn is_bitfield(&self, field: &crate::ast::Field<A>) -> bool {
+        match &field.desc {
+            FieldDesc::Size { .. }
+            | FieldDesc::Count { .. }
+            | FieldDesc::ElementSize { .. }
+            | FieldDesc::FixedScalar { .. }
+            | FieldDesc::FixedEnum { .. }
+            | FieldDesc::Reserved { .. }
+            | FieldDesc::Scalar { .. } => true,
+            FieldDesc::Typedef { type_id, .. } => {
+                let field = self.typedef.get(type_id.as_str());
+                matches!(field, Some(Decl { desc: DeclDesc::Enum { .. }, .. }))
+            }
+            _ => false,
         }
     }
 }
@@ -682,6 +736,39 @@ fn check_enum_declarations(file: &parser_ast::File) -> Result<(), Diagnostics> {
         }
     }
 
+    fn check_tag_other<'a>(
+        tag: &'a TagOther,
+        tags_by_id: &mut HashMap<&'a str, SourceRange>,
+        tag_other: &mut Option<SourceRange>,
+        diagnostics: &mut Diagnostics,
+    ) {
+        if let Some(prev) = tags_by_id.insert(&tag.id, tag.loc) {
+            diagnostics.push(
+                Diagnostic::error()
+                    .with_code(ErrorCode::DuplicateTagIdentifier)
+                    .with_message(format!("duplicate tag identifier `{}`", tag.id))
+                    .with_labels(vec![
+                        tag.loc.primary(),
+                        prev.secondary()
+                            .with_message(format!("`{}` is first declared here", tag.id)),
+                    ]),
+            )
+        }
+        if let Some(prev) = tag_other {
+            diagnostics.push(
+                Diagnostic::error()
+                    .with_code(ErrorCode::DuplicateDefaultTag)
+                    .with_message("duplicate default tag".to_owned())
+                    .with_labels(vec![
+                        tag.loc.primary(),
+                        prev.secondary()
+                            .with_message("the default tag is first declared here".to_owned()),
+                    ]),
+            )
+        }
+        *tag_other = Some(tag.loc)
+    }
+
     let mut diagnostics: Diagnostics = Default::default();
     for decl in &file.declarations {
         if let DeclDesc::Enum { tags, width, .. } = &decl.desc {
@@ -694,6 +781,7 @@ fn check_enum_declarations(file: &parser_ast::File) -> Result<(), Diagnostics> {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+            let mut tag_other = None;
 
             for tag in tags {
                 match tag {
@@ -712,6 +800,9 @@ fn check_enum_declarations(file: &parser_ast::File) -> Result<(), Diagnostics> {
                         &mut tags_by_value,
                         &mut diagnostics,
                     ),
+                    Tag::Other(other) => {
+                        check_tag_other(other, &mut tags_by_id, &mut tag_other, &mut diagnostics)
+                    }
                 }
             }
 
@@ -1842,6 +1933,17 @@ mod test {
         }
         "#
         );
+
+        raises!(
+            DuplicateTagIdentifier,
+            r#"
+        little_endian_packets
+        enum A : 8 {
+            X = 0,
+            X = ..,
+        }
+        "#
+        );
     }
 
     #[test]
@@ -2520,6 +2622,22 @@ mod test {
     }
 
     #[test]
+    fn test_e44() {
+        raises!(
+            DuplicateDefaultTag,
+            r#"
+        little_endian_packets
+        enum A : 8 {
+            A = 0,
+            X = ..,
+            B = 1,
+            Y = ..,
+        }
+        "#
+        );
+    }
+
+    #[test]
     fn test_enum_declaration() {
         valid!(
             r#"
@@ -2551,6 +2669,17 @@ mod test {
         enum A : 7 {
             A = 50..100,
             X = 101,
+        }
+        "#
+        );
+
+        valid!(
+            r#"
+        little_endian_packets
+        enum A : 7 {
+            A = 50..100,
+            X = 101,
+            UNKNOWN = ..,
         }
         "#
         );
