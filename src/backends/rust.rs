@@ -92,7 +92,7 @@ fn generate_packet_size_getter<'a>(
     let mut dynamic_widths = Vec::new();
 
     for field in fields {
-        if let Some(width) = scope.get_field_width(field, false) {
+        if let Some(width) = field.annot.static_() {
             constant_width += width;
             continue;
         }
@@ -125,10 +125,10 @@ fn generate_packet_size_getter<'a>(
                             self.#id.iter().map(|elem| elem.get_size()).sum::<usize>()
                         }
                     }
-                    Some(analyzer_ast::Decl { desc: ast::DeclDesc::Enum { .. }, .. }) => {
-                        let width = syn::Index::from(
-                            scope.get_decl_width(decl.unwrap(), false).unwrap() / 8,
-                        );
+                    Some(analyzer_ast::Decl {
+                        desc: ast::DeclDesc::Enum { width, .. }, ..
+                    }) => {
+                        let width = syn::Index::from(width / 8);
                         let mul_width = (width.index > 1).then(|| quote!(* #width));
                         quote! {
                             self.#id.len() #mul_width
@@ -483,9 +483,9 @@ fn generate_packet_decl(
         }
 
         quote! {
-            let #parent_id_lower = Arc::new(#parent_data {
+            let #parent_id_lower = #parent_data {
                 #(#field: #value,)*
-            });
+            };
         }
     });
 
@@ -510,7 +510,7 @@ fn generate_packet_decl(
             #[derive(Debug, Clone, PartialEq, Eq)]
             #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             pub enum #id_data_child {
-                #(#child(Arc<#child_data>),)*
+                #(#child(#child_data),)*
                 Payload(Bytes),
                 None,
             }
@@ -588,7 +588,7 @@ fn generate_packet_decl(
         pub struct #id_packet {
             #(
                 #[cfg_attr(feature = "serde", serde(flatten))]
-                #parent_lower_ids: Arc<#parent_data>,
+                #parent_lower_ids: #parent_data,
             )*
         }
 
@@ -637,12 +637,12 @@ fn generate_packet_decl(
 
             fn parse_inner(mut bytes: &mut Cell<&[u8]>) -> Result<Self> {
                 let data = #top_level_data::parse_inner(&mut bytes)?;
-                Self::new(Arc::new(data))
+                Self::new(data)
             }
 
             #specialize
 
-            fn new(#top_level_id_lower: Arc<#top_level_data>) -> Result<Self> {
+            fn new(#top_level_id_lower: #top_level_data) -> Result<Self> {
                 #(
                     let #parent_shifted_lower_ids = match &#parent_lower_ids.child {
                         #parent_data_child::#parent_shifted_ids(value) => value.clone(),
@@ -656,7 +656,7 @@ fn generate_packet_decl(
             }
 
             #(pub fn #all_field_getter_names(&self) -> #all_field_borrows #all_field_types {
-                #all_field_borrows #all_field_self_field.as_ref().#all_field_names
+                #all_field_borrows #all_field_self_field.#all_field_names
             })*
 
             #get_payload
@@ -1012,6 +1012,7 @@ mod tests {
     use crate::ast;
     use crate::parser::parse_inline;
     use crate::test_utils::{assert_snapshot_eq, format_rust};
+    use googletest::prelude::{elements_are, eq, expect_that};
     use paste::paste;
 
     /// Parse a string fragment as a PDL file.
@@ -1026,16 +1027,8 @@ mod tests {
         analyzer::analyze(&file).expect("analyzer error")
     }
 
-    #[track_caller]
-    fn assert_iter_eq<T: std::cmp::PartialEq + std::fmt::Debug>(
-        left: impl IntoIterator<Item = T>,
-        right: impl IntoIterator<Item = T>,
-    ) {
-        assert_eq!(left.into_iter().collect::<Vec<T>>(), right.into_iter().collect::<Vec<T>>());
-    }
-
-    #[test]
-    fn test_find_constrained_parent_fields() {
+    #[googletest::test]
+    fn test_find_constrained_parent_fields() -> googletest::Result<()> {
         let code = "
               little_endian_packets
               packet Parent {
@@ -1058,12 +1051,17 @@ mod tests {
             ";
         let file = parse_str(code);
         let scope = lint::Scope::new(&file);
-        let find_fields =
-            |id| find_constrained_parent_fields(&scope, id).map(|field| field.id().unwrap());
-        assert_iter_eq(find_fields("Parent"), vec![]);
-        assert_iter_eq(find_fields("Child"), vec!["b", "c"]);
-        assert_iter_eq(find_fields("GrandChild"), vec!["c"]);
-        assert_iter_eq(find_fields("GrandGrandChild"), vec![]);
+        let find_fields = |id| {
+            find_constrained_parent_fields(&scope, id)
+                .map(|field| field.id().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        expect_that!(find_fields("Parent"), elements_are![]);
+        expect_that!(find_fields("Child"), elements_are![eq("b"), eq("c")]);
+        expect_that!(find_fields("GrandChild"), elements_are![eq("c")]);
+        expect_that!(find_fields("GrandGrandChild"), elements_are![]);
+        Ok(())
     }
 
     /// Create a unit test for the given PDL `code`.
