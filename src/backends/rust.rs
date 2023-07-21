@@ -14,9 +14,10 @@
 
 //! Rust compiler backend.
 
-use crate::{ast, lint};
+use crate::{analyzer, ast};
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 use syn::LitInt;
 
@@ -30,25 +31,25 @@ mod types;
 use parser::FieldParser;
 use serializer::FieldSerializer;
 
-#[cfg(not(tm_mainline_prod))]
 pub use heck::ToUpperCamelCase;
 
-#[cfg(tm_mainline_prod)]
-pub trait ToUpperCamelCase {
-    fn to_upper_camel_case(&self) -> String;
+pub trait ToIdent {
+    /// Generate a sanitized rust identifier.
+    /// Rust specific keywords are renamed for validity.
+    fn to_ident(self) -> proc_macro2::Ident;
 }
 
-#[cfg(tm_mainline_prod)]
-impl ToUpperCamelCase for str {
-    fn to_upper_camel_case(&self) -> String {
-        use heck::CamelCase;
-        let camel_case = self.to_camel_case();
-        if camel_case.is_empty() {
-            camel_case
-        } else {
-            // PDL identifiers are a-zA-z0-9, so we're dealing with
-            // simple ASCII text.
-            format!("{}{}", &camel_case[..1].to_ascii_uppercase(), &camel_case[1..])
+impl ToIdent for &'_ str {
+    fn to_ident(self) -> proc_macro2::Ident {
+        match self {
+            "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern"
+            | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod"
+            | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct"
+            | "super" | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while"
+            | "async" | "await" | "dyn" | "abstract" | "become" | "box" | "do" | "final"
+            | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual" | "yield"
+            | "try" => format_ident!("r#{}", self),
+            _ => format_ident!("{}", self),
         }
     }
 }
@@ -84,7 +85,7 @@ pub fn mask_bits(n: usize, suffix: &str) -> syn::LitInt {
 }
 
 fn generate_packet_size_getter<'a>(
-    scope: &lint::Scope<'a>,
+    scope: &analyzer::Scope<'a>,
     fields: impl Iterator<Item = &'a analyzer_ast::Field>,
     is_packet: bool,
 ) -> (usize, proc_macro2::TokenStream) {
@@ -97,7 +98,7 @@ fn generate_packet_size_getter<'a>(
             continue;
         }
 
-        let decl = scope.get_field_declaration(field);
+        let decl = scope.get_type_declaration(field);
         dynamic_widths.push(match &field.desc {
             ast::FieldDesc::Payload { .. } | ast::FieldDesc::Body { .. } => {
                 if is_packet {
@@ -111,11 +112,11 @@ fn generate_packet_size_getter<'a>(
                 }
             }
             ast::FieldDesc::Typedef { id, .. } => {
-                let id = format_ident!("{id}");
+                let id = id.to_ident();
                 quote!(self.#id.get_size())
             }
             ast::FieldDesc::Array { id, width, .. } => {
-                let id = format_ident!("{id}");
+                let id = id.to_ident();
                 match &decl {
                     Some(analyzer_ast::Decl {
                         desc: ast::DeclDesc::Struct { .. } | ast::DeclDesc::CustomField { .. },
@@ -163,7 +164,10 @@ fn generate_packet_size_getter<'a>(
     )
 }
 
-fn top_level_packet<'a>(scope: &lint::Scope<'a>, packet_name: &'a str) -> &'a analyzer_ast::Decl {
+fn top_level_packet<'a>(
+    scope: &analyzer::Scope<'a>,
+    packet_name: &'a str,
+) -> &'a analyzer_ast::Decl {
     let mut decl = scope.typedef[packet_name];
     while let ast::DeclDesc::Packet { parent_id: Some(parent_id), .. }
     | ast::DeclDesc::Struct { parent_id: Some(parent_id), .. } = &decl.desc
@@ -173,46 +177,41 @@ fn top_level_packet<'a>(scope: &lint::Scope<'a>, packet_name: &'a str) -> &'a an
     decl
 }
 
-/// Find all constrained fields in children of `id`.
-fn find_constrained_fields<'a>(
-    scope: &'a lint::Scope<'a>,
-    id: &'a str,
-) -> Vec<&'a analyzer_ast::Field> {
-    let mut fields = Vec::new();
-    let mut field_names = BTreeSet::new();
-    let mut children = scope.iter_children(id).collect::<Vec<_>>();
-
-    while let Some(child) = children.pop() {
-        if let ast::DeclDesc::Packet { id, constraints, .. }
-        | ast::DeclDesc::Struct { id, constraints, .. } = &child.desc
-        {
-            let packet_scope = &scope.scopes[&scope.typedef[id]];
-            for constraint in constraints {
-                if field_names.insert(&constraint.id) {
-                    fields.push(packet_scope.all_fields[&constraint.id]);
-                }
-            }
-            children.extend(scope.iter_children(id).collect::<Vec<_>>());
-        }
-    }
-
-    fields
-}
-
 /// Find parent fields which are constrained in child packets.
 ///
 /// These fields are the fields which need to be passed in when
 /// parsing a `id` packet since their values are needed for one or
 /// more child packets.
 fn find_constrained_parent_fields<'a>(
-    scope: &'a lint::Scope<'a>,
-    id: &'a str,
-) -> impl Iterator<Item = &'a analyzer_ast::Field> {
-    let packet_scope = &scope.scopes[&scope.typedef[id]];
-    find_constrained_fields(scope, id).into_iter().filter(|field| {
-        let id = field.id().unwrap();
-        packet_scope.all_fields.contains_key(id) && packet_scope.get_packet_field(id).is_none()
-    })
+    scope: &analyzer::Scope<'a>,
+    id: &str,
+) -> Vec<&'a analyzer_ast::Field> {
+    let all_parent_fields: HashMap<String, &'a analyzer_ast::Field> = HashMap::from_iter(
+        scope
+            .iter_parent_fields(scope.typedef[id])
+            .filter_map(|f| f.id().map(|id| (id.to_string(), f))),
+    );
+
+    let mut fields = Vec::new();
+    let mut field_names = BTreeSet::new();
+    let mut children = scope.iter_children(scope.typedef[id]).collect::<Vec<_>>();
+
+    while let Some(child) = children.pop() {
+        if let ast::DeclDesc::Packet { id, constraints, .. }
+        | ast::DeclDesc::Struct { id, constraints, .. } = &child.desc
+        {
+            for constraint in constraints {
+                if field_names.insert(&constraint.id)
+                    && all_parent_fields.contains_key(&constraint.id)
+                {
+                    fields.push(all_parent_fields[&constraint.id]);
+                }
+            }
+            children.extend(scope.iter_children(scope.typedef[id]).collect::<Vec<_>>());
+        }
+    }
+
+    fields
 }
 
 /// Generate the declaration and implementation for a data struct.
@@ -220,27 +219,26 @@ fn find_constrained_parent_fields<'a>(
 /// This struct will hold the data for a packet or a struct. It knows
 /// how to parse and serialize its own fields.
 fn generate_data_struct(
-    scope: &lint::Scope<'_>,
+    scope: &analyzer::Scope<'_>,
     endianness: ast::EndiannessValue,
     id: &str,
 ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     let decl = scope.typedef[id];
-    let packet_scope = &scope.scopes[&decl];
     let is_packet = matches!(&decl.desc, ast::DeclDesc::Packet { .. });
 
     let span = format_ident!("bytes");
     let serializer_span = format_ident!("buffer");
     let mut field_parser = FieldParser::new(scope, endianness, id, &span);
     let mut field_serializer = FieldSerializer::new(scope, endianness, id, &serializer_span);
-    for field in packet_scope.iter_fields() {
+    for field in decl.fields() {
         field_parser.add(field);
         field_serializer.add(field);
     }
     field_parser.done();
 
     let (parse_arg_names, parse_arg_types) = if is_packet {
-        let fields = find_constrained_parent_fields(scope, id).collect::<Vec<_>>();
-        let names = fields.iter().map(|f| format_ident!("{}", f.id().unwrap())).collect::<Vec<_>>();
+        let fields = find_constrained_parent_fields(scope, id);
+        let names = fields.iter().map(|f| f.id().unwrap().to_ident()).collect::<Vec<_>>();
         let types = fields.iter().map(|f| types::rust_type(f)).collect::<Vec<_>>();
         (names, types)
     } else {
@@ -248,7 +246,7 @@ fn generate_data_struct(
     };
 
     let (constant_width, packet_size) =
-        generate_packet_size_getter(scope, packet_scope.iter_fields(), is_packet);
+        generate_packet_size_getter(scope, decl.fields(), is_packet);
     let conforms = if constant_width == 0 {
         quote! { true }
     } else {
@@ -257,14 +255,13 @@ fn generate_data_struct(
     };
 
     let visibility = if is_packet { quote!() } else { quote!(pub) };
-    let has_payload = packet_scope.get_payload_field().is_some();
-    let has_children = scope.iter_children(id).next().is_some();
+    let has_payload = decl.payload().is_some();
+    let has_children = scope.iter_children(decl).next().is_some();
 
-    let struct_name = if is_packet { format_ident!("{id}Data") } else { format_ident!("{id}") };
-    let fields_with_ids =
-        packet_scope.iter_fields().filter(|f| f.id().is_some()).collect::<Vec<_>>();
+    let struct_name = if is_packet { format_ident!("{id}Data") } else { id.to_ident() };
+    let fields_with_ids = decl.fields().filter(|f| f.id().is_some()).collect::<Vec<_>>();
     let mut field_names =
-        fields_with_ids.iter().map(|f| format_ident!("{}", f.id().unwrap())).collect::<Vec<_>>();
+        fields_with_ids.iter().map(|f| f.id().unwrap().to_ident()).collect::<Vec<_>>();
     let mut field_types = fields_with_ids.iter().map(|f| types::rust_type(f)).collect::<Vec<_>>();
     if has_children || has_payload {
         if is_packet {
@@ -326,26 +323,10 @@ fn generate_data_struct(
     (data_struct_decl, data_struct_impl)
 }
 
-/// Find all parents from `id`.
-///
-/// This includes the `Decl` for `id` itself.
-fn find_parents<'a>(scope: &lint::Scope<'a>, id: &str) -> Vec<&'a analyzer_ast::Decl> {
-    let mut decl = scope.typedef[id];
-    let mut parents = vec![decl];
-    while let ast::DeclDesc::Packet { parent_id: Some(parent_id), .. }
-    | ast::DeclDesc::Struct { parent_id: Some(parent_id), .. } = &decl.desc
-    {
-        decl = scope.typedef[parent_id];
-        parents.push(decl);
-    }
-    parents.reverse();
-    parents
-}
-
 /// Turn the constraint into a value (such as `10` or
 /// `SomeEnum::Foo`).
 pub fn constraint_to_value(
-    packet_scope: &lint::PacketScope<'_>,
+    all_fields: &HashMap<String, &'_ analyzer_ast::Field>,
     constraint: &ast::Constraint,
 ) -> proc_macro2::TokenStream {
     match constraint {
@@ -356,8 +337,8 @@ pub fn constraint_to_value(
         // TODO(mgeisler): include type_id in `ast::Constraint` and
         // drop the packet_scope argument.
         ast::Constraint { tag_id: Some(tag_id), .. } => {
-            let type_id = match &packet_scope.all_fields[&constraint.id].desc {
-                ast::FieldDesc::Typedef { type_id, .. } => format_ident!("{type_id}"),
+            let type_id = match &all_fields[&constraint.id].desc {
+                ast::FieldDesc::Typedef { type_id, .. } => type_id.to_ident(),
                 _ => unreachable!("Invalid constraint: {constraint:?}"),
             };
             let tag_id = format_ident!("{}", tag_id.to_upper_camel_case());
@@ -369,95 +350,99 @@ pub fn constraint_to_value(
 
 /// Generate code for a `ast::Decl::Packet`.
 fn generate_packet_decl(
-    scope: &lint::Scope<'_>,
+    scope: &analyzer::Scope<'_>,
     endianness: ast::EndiannessValue,
     id: &str,
 ) -> proc_macro2::TokenStream {
-    let packet_scope = &scope.scopes[&scope.typedef[id]];
-
+    let decl = scope.typedef[id];
     let top_level = top_level_packet(scope, id);
     let top_level_id = top_level.id().unwrap();
-    let top_level_packet = format_ident!("{top_level_id}");
+    let top_level_packet = top_level_id.to_ident();
     let top_level_data = format_ident!("{top_level_id}Data");
-    let top_level_id_lower = format_ident!("{}", top_level_id.to_lowercase());
+    let top_level_id_lower = top_level_id.to_lowercase().to_ident();
 
     // TODO(mgeisler): use the convert_case crate to convert between
     // `FooBar` and `foo_bar` in the code below.
     let span = format_ident!("bytes");
-    let id_lower = format_ident!("{}", id.to_lowercase());
-    let id_packet = format_ident!("{id}");
+    let id_lower = id.to_lowercase().to_ident();
+    let id_packet = id.to_ident();
     let id_child = format_ident!("{id}Child");
     let id_data_child = format_ident!("{id}DataChild");
     let id_builder = format_ident!("{id}Builder");
 
-    let parents = find_parents(scope, id);
+    let mut parents = scope.iter_parents_and_self(decl).collect::<Vec<_>>();
+    parents.reverse();
+
     let parent_ids = parents.iter().map(|p| p.id().unwrap()).collect::<Vec<_>>();
-    let parent_shifted_ids = parent_ids.iter().skip(1).map(|id| format_ident!("{id}"));
+    let parent_shifted_ids = parent_ids.iter().skip(1).map(|id| id.to_ident());
     let parent_lower_ids =
-        parent_ids.iter().map(|id| format_ident!("{}", id.to_lowercase())).collect::<Vec<_>>();
+        parent_ids.iter().map(|id| id.to_lowercase().to_ident()).collect::<Vec<_>>();
     let parent_shifted_lower_ids = parent_lower_ids.iter().skip(1).collect::<Vec<_>>();
-    let parent_packet = parent_ids.iter().map(|id| format_ident!("{id}"));
+    let parent_packet = parent_ids.iter().map(|id| id.to_ident());
     let parent_data = parent_ids.iter().map(|id| format_ident!("{id}Data"));
     let parent_data_child = parent_ids.iter().map(|id| format_ident!("{id}DataChild"));
 
     let all_fields = {
-        let mut fields = packet_scope.all_fields.values().collect::<Vec<_>>();
+        let mut fields = scope.iter_fields(decl).filter(|d| d.id().is_some()).collect::<Vec<_>>();
         fields.sort_by_key(|f| f.id());
         fields
     };
-    let all_field_names =
-        all_fields.iter().map(|f| format_ident!("{}", f.id().unwrap())).collect::<Vec<_>>();
+    let all_named_fields =
+        HashMap::from_iter(all_fields.iter().map(|f| (f.id().unwrap().to_string(), *f)));
+
+    let all_field_names = all_fields.iter().map(|f| f.id().unwrap().to_ident()).collect::<Vec<_>>();
     let all_field_types = all_fields.iter().map(|f| types::rust_type(f)).collect::<Vec<_>>();
     let all_field_borrows =
         all_fields.iter().map(|f| types::rust_borrow(f, scope)).collect::<Vec<_>>();
-    let all_field_getter_names = all_field_names.iter().map(|id| format_ident!("get_{id}"));
+    let all_field_getter_names =
+        all_fields.iter().map(|f| format_ident!("get_{}", f.id().unwrap()));
     let all_field_self_field = all_fields.iter().map(|f| {
         for (parent, parent_id) in parents.iter().zip(parent_lower_ids.iter()) {
-            if scope.scopes[parent].iter_fields().any(|ff| ff.id() == f.id()) {
+            if parent.fields().any(|ff| ff.id() == f.id()) {
                 return quote!(self.#parent_id);
             }
         }
         unreachable!("Could not find {f:?} in parent chain");
     });
 
+    let all_constraints = HashMap::<String, _>::from_iter(
+        scope.iter_constraints(decl).map(|c| (c.id.to_string(), c)),
+    );
+
     let unconstrained_fields = all_fields
         .iter()
-        .filter(|f| !packet_scope.all_constraints.contains_key(f.id().unwrap()))
+        .filter(|f| !all_constraints.contains_key(f.id().unwrap()))
         .collect::<Vec<_>>();
-    let unconstrained_field_names = unconstrained_fields
-        .iter()
-        .map(|f| format_ident!("{}", f.id().unwrap()))
-        .collect::<Vec<_>>();
+    let unconstrained_field_names =
+        unconstrained_fields.iter().map(|f| f.id().unwrap().to_ident()).collect::<Vec<_>>();
     let unconstrained_field_types = unconstrained_fields.iter().map(|f| types::rust_type(f));
 
     let rev_parents = parents.iter().rev().collect::<Vec<_>>();
     let builder_assignments = rev_parents.iter().enumerate().map(|(idx, parent)| {
         let parent_id = parent.id().unwrap();
-        let parent_id_lower = format_ident!("{}", parent_id.to_lowercase());
+        let parent_id_lower = parent_id.to_lowercase().to_ident();
         let parent_data = format_ident!("{parent_id}Data");
         let parent_data_child = format_ident!("{parent_id}DataChild");
-        let parent_packet_scope = &scope.scopes[&scope.typedef[parent_id]];
 
         let named_fields = {
-            let mut names =
-                parent_packet_scope.iter_fields().filter_map(ast::Field::id).collect::<Vec<_>>();
+            let mut names = parent.fields().filter_map(ast::Field::id).collect::<Vec<_>>();
             names.sort_unstable();
             names
         };
 
-        let mut field = named_fields.iter().map(|id| format_ident!("{id}")).collect::<Vec<_>>();
+        let mut field = named_fields.iter().map(|id| id.to_ident()).collect::<Vec<_>>();
         let mut value = named_fields
             .iter()
-            .map(|&id| match packet_scope.all_constraints.get(id) {
-                Some(constraint) => constraint_to_value(packet_scope, constraint),
+            .map(|&id| match all_constraints.get(id) {
+                Some(constraint) => constraint_to_value(&all_named_fields, constraint),
                 None => {
-                    let id = format_ident!("{id}");
+                    let id = id.to_ident();
                     quote!(self.#id)
                 }
             })
             .collect::<Vec<_>>();
 
-        if parent_packet_scope.get_payload_field().is_some() {
+        if parent.payload().is_some() {
             field.push(format_ident!("child"));
             if idx == 0 {
                 // Top-most parent, the child is simply created from
@@ -471,13 +456,13 @@ fn generate_packet_decl(
             } else {
                 // Child is created from the previous parent.
                 let prev_parent_id = rev_parents[idx - 1].id().unwrap();
-                let prev_parent_id_lower = format_ident!("{}", prev_parent_id.to_lowercase());
-                let prev_parent_id = format_ident!("{prev_parent_id}");
+                let prev_parent_id_lower = prev_parent_id.to_lowercase().to_ident();
+                let prev_parent_id = prev_parent_id.to_ident();
                 value.push(quote! {
                     #parent_data_child::#prev_parent_id(#prev_parent_id_lower)
                 });
             }
-        } else if scope.iter_children(parent_id).next().is_some() {
+        } else if scope.iter_children(parent).next().is_some() {
             field.push(format_ident!("child"));
             value.push(quote! { #parent_data_child::None });
         }
@@ -489,11 +474,10 @@ fn generate_packet_decl(
         }
     });
 
-    let children = scope.iter_children(id).collect::<Vec<_>>();
-    let has_payload = packet_scope.get_payload_field().is_some();
+    let children = scope.iter_children(decl).collect::<Vec<_>>();
+    let has_payload = decl.payload().is_some();
     let has_children_or_payload = !children.is_empty() || has_payload;
-    let child =
-        children.iter().map(|child| format_ident!("{}", child.id().unwrap())).collect::<Vec<_>>();
+    let child = children.iter().map(|child| child.id().unwrap().to_ident()).collect::<Vec<_>>();
     let child_data = child.iter().map(|child| format_ident!("{child}Data")).collect::<Vec<_>>();
     let get_payload = (children.is_empty() && has_payload).then(|| {
         quote! {
@@ -555,8 +539,7 @@ fn generate_packet_decl(
         }
     });
 
-    let ancestor_packets =
-        parent_ids[..parent_ids.len() - 1].iter().map(|id| format_ident!("{id}"));
+    let ancestor_packets = parent_ids[..parent_ids.len() - 1].iter().map(|id| id.to_ident());
     let impl_from_and_try_from = (top_level_id != id).then(|| {
         quote! {
             #(
@@ -689,7 +672,7 @@ fn generate_packet_decl(
 
 /// Generate code for a `ast::Decl::Struct`.
 fn generate_struct_decl(
-    scope: &lint::Scope<'_>,
+    scope: &analyzer::Scope<'_>,
     endianness: ast::EndiannessValue,
     id: &str,
 ) -> proc_macro2::TokenStream {
@@ -710,20 +693,26 @@ fn generate_struct_decl(
 ///            an additional Unknown case for unmatched valued. Complete
 ///            enums (where the full range of values is covered) are
 ///            automatically closed.
-fn generate_enum_decl(
-    id: &str,
-    tags: &[ast::Tag],
-    width: usize,
-    open: bool,
-) -> proc_macro2::TokenStream {
+fn generate_enum_decl(id: &str, tags: &[ast::Tag], width: usize) -> proc_macro2::TokenStream {
+    // Determine if the enum is open, i.e. a default tag is defined.
+    fn enum_default_tag(tags: &[ast::Tag]) -> Option<ast::TagOther> {
+        tags.iter()
+            .filter_map(|tag| match tag {
+                ast::Tag::Other(tag) => Some(tag.clone()),
+                _ => None,
+            })
+            .next()
+    }
+
     // Determine if the enum is complete, i.e. all values in the backing
     // integer range have a matching tag in the original declaration.
     fn enum_is_complete(tags: &[ast::Tag], max: usize) -> bool {
         let mut ranges = tags
             .iter()
-            .map(|tag| match tag {
-                ast::Tag::Value(tag) => (tag.value, tag.value),
-                ast::Tag::Range(tag) => tag.range.clone().into_inner(),
+            .filter_map(|tag| match tag {
+                ast::Tag::Value(tag) => Some((tag.value, tag.value)),
+                ast::Tag::Range(tag) => Some(tag.range.clone().into_inner()),
+                _ => None,
             })
             .collect::<Vec<_>>();
         ranges.sort_unstable();
@@ -738,8 +727,7 @@ fn generate_enum_decl(
             })
     }
 
-    // Determine if the enum is primitive, i.e. does not contain any
-    // tag range.
+    // Determine if the enum is primitive, i.e. does not contain any tag range.
     fn enum_is_primitive(tags: &[ast::Tag]) -> bool {
         tags.iter().all(|tag| matches!(tag, ast::Tag::Value(_)))
     }
@@ -768,13 +756,15 @@ fn generate_enum_decl(
     let backing_type = types::Integer::new(width);
     let backing_type_str = proc_macro2::Literal::string(&format!("u{}", backing_type.width));
     let range_max = scalar_max(width);
+    let default_tag = enum_default_tag(tags);
+    let is_open = default_tag.is_some();
     let is_complete = enum_is_complete(tags, scalar_max(width));
     let is_primitive = enum_is_primitive(tags);
-    let name = format_ident!("{id}");
+    let name = id.to_ident();
 
     // Generate the variant cases for the enum declaration.
     // Tags declared in ranges are flattened in the same declaration.
-    let use_variant_values = is_primitive && (is_complete || !open);
+    let use_variant_values = is_primitive && (is_complete || !is_open);
     let repr_u64 = use_variant_values.then(|| quote! { #[repr(u64)] });
     let mut variants = vec![];
     for tag in tags.iter() {
@@ -790,6 +780,7 @@ fn generate_enum_decl(
                 let id = format_tag_ident(&tag.id);
                 variants.push(quote! { #id(Private<#backing_type>) })
             }
+            ast::Tag::Other(_) => (),
         }
     }
 
@@ -813,6 +804,7 @@ fn generate_enum_decl(
                 let end = format_value(*tag.range.end());
                 from_cases.push(quote! { #start ..= #end => Ok(#name::#id(Private(value))) })
             }
+            ast::Tag::Other(_) => (),
         }
     }
 
@@ -834,19 +826,22 @@ fn generate_enum_decl(
                 let id = format_tag_ident(&tag.id);
                 into_cases.push(quote! { #name::#id(Private(value)) => *value })
             }
+            ast::Tag::Other(_) => (),
         }
     }
 
     // Generate a default case if the enum is open and incomplete.
-    if !is_complete && open {
-        variants.push(quote! { Unknown(Private<#backing_type>) });
-        from_cases.push(quote! { 0..#range_max => Ok(#name::Unknown(Private(value))) });
-        into_cases.push(quote! { #name::Unknown(Private(value)) => *value });
+    if !is_complete && is_open {
+        let unknown_id = format_tag_ident(&default_tag.unwrap().id);
+        let range_max = format_value(range_max);
+        variants.push(quote! { #unknown_id(Private<#backing_type>) });
+        from_cases.push(quote! { 0..=#range_max => Ok(#name::#unknown_id(Private(value))) });
+        into_cases.push(quote! { #name::#unknown_id(Private(value)) => *value });
     }
 
     // Generate an error case if the enum size is lower than the backing
     // type size, or if the enum is closed or incomplete.
-    if backing_type.width != width || (!is_complete && !open) {
+    if backing_type.width != width || (!is_complete && !is_open) {
         from_cases.push(quote! { _ => Err(value) });
     }
 
@@ -907,7 +902,7 @@ fn generate_enum_decl(
 /// * `id` - Enum identifier.
 /// * `width` - Width of the backing type of the enum, in bits.
 fn generate_custom_field_decl(id: &str, width: usize) -> proc_macro2::TokenStream {
-    let id = format_ident!("{}", id);
+    let id = id.to_ident();
     let backing_type = types::Integer::new(width);
     let backing_type_str = proc_macro2::Literal::string(&format!("u{}", backing_type.width));
     let max_value = mask_bits(width, &format!("u{}", backing_type.width));
@@ -964,7 +959,7 @@ fn generate_custom_field_decl(id: &str, width: usize) -> proc_macro2::TokenStrea
 }
 
 fn generate_decl(
-    scope: &lint::Scope<'_>,
+    scope: &analyzer::Scope<'_>,
     file: &analyzer_ast::File,
     decl: &analyzer_ast::Decl,
 ) -> proc_macro2::TokenStream {
@@ -978,7 +973,7 @@ fn generate_decl(
             // implement the recursive (de)serialization.
             generate_struct_decl(scope, file.endianness.value, id)
         }
-        ast::DeclDesc::Enum { id, tags, width } => generate_enum_decl(id, tags, *width, false),
+        ast::DeclDesc::Enum { id, tags, width } => generate_enum_decl(id, tags, *width),
         ast::DeclDesc::CustomField { id, width: Some(width), .. } => {
             generate_custom_field_decl(id, *width)
         }
@@ -994,7 +989,7 @@ pub fn generate(sources: &ast::SourceDatabase, file: &analyzer_ast::File) -> Str
     let source = sources.get(file.file).expect("could not read source");
     let preamble = preamble::generate(Path::new(source.name()));
 
-    let scope = lint::Scope::new(file);
+    let scope = analyzer::Scope::new(file).expect("could not create scope");
     let decls = file.declarations.iter().map(|decl| generate_decl(&scope, file, decl));
     let code = quote! {
         #preamble
@@ -1050,9 +1045,10 @@ mod tests {
               }
             ";
         let file = parse_str(code);
-        let scope = lint::Scope::new(&file);
+        let scope = analyzer::Scope::new(&file).unwrap();
         let find_fields = |id| {
             find_constrained_parent_fields(&scope, id)
+                .iter()
                 .map(|field| field.id().unwrap())
                 .collect::<Vec<_>>()
         };
@@ -1120,14 +1116,18 @@ mod tests {
     test_pdl!(
         enum_declaration,
         r#"
-        // Should generate unknown case.
-        enum IncompleteTruncated : 3 {
+        enum IncompleteTruncatedClosed : 3 {
             A = 0,
             B = 1,
         }
 
-        // Should generate unknown case.
-        enum IncompleteTruncatedWithRange : 3 {
+        enum IncompleteTruncatedOpen : 3 {
+            A = 0,
+            B = 1,
+            UNKNOWN = ..
+        }
+
+        enum IncompleteTruncatedClosedWithRange : 3 {
             A = 0,
             B = 1..6 {
                 X = 1,
@@ -1135,7 +1135,15 @@ mod tests {
             }
         }
 
-        // Should generate unreachable case.
+        enum IncompleteTruncatedOpenWithRange : 3 {
+            A = 0,
+            B = 1..6 {
+                X = 1,
+                Y = 2,
+            },
+            UNKNOWN = ..
+        }
+
         enum CompleteTruncated : 3 {
             A = 0,
             B = 1,
@@ -1147,7 +1155,6 @@ mod tests {
             H = 7,
         }
 
-        // Should generate unreachable case.
         enum CompleteTruncatedWithRange : 3 {
             A = 0,
             B = 1..7 {
@@ -1156,7 +1163,6 @@ mod tests {
             }
         }
 
-        // Should generate no unknown or unreachable case.
         enum CompleteWithRange : 8 {
             A = 0,
             B = 1,
@@ -1518,6 +1524,15 @@ mod tests {
 
           packet NormalGrandChild2 : AliasChild (v = C) {
               _payload_
+          }
+        "
+    );
+
+    test_pdl!(
+        reserved_identifier,
+        "
+          packet Test {
+            type: 8,
           }
         "
     );
