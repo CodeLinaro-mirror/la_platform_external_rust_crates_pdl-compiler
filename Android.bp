@@ -7,7 +7,7 @@ rust_binary_host {
     name: "generate_canonical_tests",
     crate_name: "generate_canonical_tests",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.1.3",
+    cargo_pkg_version: "0.1.5",
     srcs: ["src/bin/generate-canonical-tests.rs"],
     edition: "2021",
     features: [
@@ -37,7 +37,7 @@ rust_library_host {
     name: "libpdl_compiler",
     crate_name: "pdl_compiler",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.1.3",
+    cargo_pkg_version: "0.1.5",
     srcs: ["src/lib.rs"],
     edition: "2021",
     features: [
@@ -66,7 +66,7 @@ rust_binary_host {
     name: "pdlc",
     crate_name: "pdlc",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.1.3",
+    cargo_pkg_version: "0.1.5",
     srcs: ["src/main.rs"],
     edition: "2021",
     features: [
@@ -98,7 +98,7 @@ genrule_defaults {
     cmd: "$(location :pdlc) --output-format rust $(in) > $(out)",
     tools: [":pdlc"],
     defaults_visibility: [
-        "//system/nfc/src",
+        "//system/nfc:__subpackages__",
         "//external/uwb/src",
         "//packages/modules/Bluetooth:__subpackages__",
     ],
