@@ -45,7 +45,7 @@ pub struct SourceRange {
 
 pub trait Annotation: fmt::Debug + Serialize {
     type FieldAnnotation: Default + fmt::Debug + Clone;
-    type DeclAnnotation: Default + fmt::Debug;
+    type DeclAnnotation: Default + fmt::Debug + Clone;
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -86,11 +86,19 @@ pub struct TagRange {
     pub tags: Vec<TagValue>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename = "tag")]
+pub struct TagOther {
+    pub id: String,
+    pub loc: SourceRange,
+}
+
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Tag {
     Value(TagValue),
     Range(TagRange),
+    Other(TagOther),
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -157,7 +165,7 @@ pub struct TestCase {
     pub input: String,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(tag = "kind")]
 pub enum DeclDesc<A: Annotation> {
     #[serde(rename = "checksum_declaration")]
@@ -186,7 +194,7 @@ pub enum DeclDesc<A: Annotation> {
     Test { type_id: String, test_cases: Vec<TestCase> },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct Decl<A: Annotation> {
     pub loc: SourceRange,
     #[serde(skip_serializing)]
@@ -195,7 +203,7 @@ pub struct Decl<A: Annotation> {
     pub desc: DeclDesc<A>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct File<A: Annotation> {
     pub version: String,
     pub file: FileId,
@@ -288,23 +296,35 @@ impl PartialEq for TagRange {
     }
 }
 
+impl Eq for TagOther {}
+impl PartialEq for TagOther {
+    fn eq(&self, other: &Self) -> bool {
+        // Implement structual equality, leave out loc.
+        self.id == other.id
+    }
+}
+
 impl Tag {
     pub fn id(&self) -> &str {
         match self {
-            Tag::Value(TagValue { id, .. }) | Tag::Range(TagRange { id, .. }) => id,
+            Tag::Value(TagValue { id, .. })
+            | Tag::Range(TagRange { id, .. })
+            | Tag::Other(TagOther { id, .. }) => id,
         }
     }
 
     pub fn loc(&self) -> &SourceRange {
         match self {
-            Tag::Value(TagValue { loc, .. }) | Tag::Range(TagRange { loc, .. }) => loc,
+            Tag::Value(TagValue { loc, .. })
+            | Tag::Range(TagRange { loc, .. })
+            | Tag::Other(TagOther { loc, .. }) => loc,
         }
     }
 
     pub fn value(&self) -> Option<usize> {
         match self {
             Tag::Value(TagValue { value, .. }) => Some(*value),
-            Tag::Range(_) => None,
+            Tag::Range(_) | Tag::Other(_) => None,
         }
     }
 }
@@ -449,6 +469,31 @@ impl<A: Annotation> Decl<A> {
             | DeclDesc::Group { fields, .. } => fields.iter(),
             _ => [].iter(),
         }
+    }
+
+    /// Return the reference to the payload or body field in a declaration,
+    /// if present.
+    pub fn payload(&self) -> Option<&Field<A>> {
+        self.fields()
+            .find(|field| matches!(&field.desc, FieldDesc::Payload { .. } | FieldDesc::Body { .. }))
+    }
+
+    /// Return the reference to the payload or body size field in a declaration,
+    /// if present.
+    pub fn payload_size(&self) -> Option<&Field<A>> {
+        self.fields().find(|field| match &field.desc {
+            FieldDesc::Size { field_id, .. } => field_id == "_payload_" || field_id == "_body_",
+            _ => false,
+        })
+    }
+
+    /// Return the reference to the array size or count field in a declaration,
+    /// if present.
+    pub fn array_size(&self, id: &str) -> Option<&Field<A>> {
+        self.fields().find(|field| match &field.desc {
+            FieldDesc::Size { field_id, .. } | FieldDesc::Count { field_id, .. } => field_id == id,
+            _ => false,
+        })
     }
 
     pub fn kind(&self) -> &str {
