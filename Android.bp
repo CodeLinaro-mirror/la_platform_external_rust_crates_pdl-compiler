@@ -29,8 +29,6 @@ rust_binary_host {
     ],
     proc_macros: ["libpest_derive"],
     compile_multilib: "first",
-    product_available: true,
-    vendor_available: true,
 }
 
 rust_library_host {
@@ -58,8 +56,6 @@ rust_library_host {
     ],
     proc_macros: ["libpest_derive"],
     compile_multilib: "first",
-    product_available: true,
-    vendor_available: true,
 }
 
 rust_binary_host {
@@ -88,8 +84,6 @@ rust_binary_host {
     ],
     proc_macros: ["libpest_derive"],
     compile_multilib: "first",
-    product_available: true,
-    vendor_available: true,
 }
 
 // Defaults for rust backend generation.
