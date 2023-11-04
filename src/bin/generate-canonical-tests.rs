@@ -65,7 +65,7 @@ fn generate_unit_tests(input: &str, packet_names: &[&str], module_name: &str) {
         .unwrap_or_else(|err| panic!("Could not read {input}: {err}"));
     let packets: Vec<Packet> = serde_json::from_str(&data).expect("Could not parse JSON");
 
-    let module = format_ident!("{}", module_name);
+    let module = syn::parse_str::<syn::Path>(module_name).unwrap();
     let mut tests = Vec::new();
     for packet in &packets {
         for (i, test_vector) in packet.tests.iter().enumerate() {
@@ -131,7 +131,7 @@ fn generate_unit_tests(input: &str, packet_names: &[&str], module_name: &str) {
     let code = quote! {
         #![allow(warnings, missing_docs)]
 
-        use #module::Packet;
+        use pdl_runtime::Packet;
         use serde_json::json;
 
         #(#tests)*
@@ -174,6 +174,9 @@ fn main() {
             "Packet_Array_Field_UnsizedElement_VariableSize",
             "Packet_Array_Field_SizedElement_VariableSize_Padded",
             "Packet_Array_Field_UnsizedElement_VariableCount_Padded",
+            "Packet_Optional_Scalar_Field",
+            "Packet_Optional_Enum_Field",
+            "Packet_Optional_Struct_Field",
             "Packet_Body_Field_UnknownSize",
             "Packet_Body_Field_UnknownSize_Terminal",
             "Packet_Body_Field_VariableSize",
@@ -229,6 +232,9 @@ fn main() {
             "Struct_Array_Field_UnsizedElement_VariableSize",
             "Struct_Array_Field_SizedElement_VariableSize_Padded",
             "Struct_Array_Field_UnsizedElement_VariableCount_Padded",
+            "Struct_Optional_Scalar_Field",
+            "Struct_Optional_Enum_Field",
+            "Struct_Optional_Struct_Field",
             "Struct_Enum_Field",
             "Struct_FixedEnum_Field",
             "Struct_FixedScalar_Field",
