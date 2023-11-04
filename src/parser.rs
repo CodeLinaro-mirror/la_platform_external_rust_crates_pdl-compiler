@@ -35,12 +35,18 @@ pub mod ast {
 }
 
 // Generate the PDL parser.
-// TODO: use #[grammar = "pdl.pest"]
-// currently not possible because CARGO_MANIFEST_DIR is not set
-// in soong environment.
+//
+// TODO:
+// - use #[grammar = "pdl.pest"]
+//   currently not possible because CARGO_MANIFEST_DIR is not set
+//   in soong environment.
+// - use silent atomic rules for keywords like
+//   ENUM = @{ "enum" ~ WHITESPACE }
+//   currently not implemented in pest:
+//   https://github.com/pest-parser/pest/issues/520
 #[derive(pest_derive::Parser)]
 #[grammar_inline = r#"
-WHITESPACE = _{ " " | "\n" }
+WHITESPACE = _{ " " | "\n" | "\r" | "\t" }
 COMMENT = { block_comment | line_comment }
 
 block_comment = { "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
@@ -60,7 +66,15 @@ integer = @{ hexvalue | intvalue }
 string = @{ "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
 size_modifier = @{ "+" ~ intvalue }
 
-endianness_declaration = { "little_endian_packets" | "big_endian_packets" }
+ENUM = @{ "enum" ~ WHITESPACE }
+PACKET = @{ "packet" ~ WHITESPACE }
+STRUCT = @{ "struct" ~ WHITESPACE }
+GROUP = @{ "group" ~ WHITESPACE }
+CHECKSUM = @{ "checksum" ~ WHITESPACE }
+CUSTOM_FIELD = @{ "custom_field" ~ WHITESPACE }
+TEST = @{ "test" ~ WHITESPACE }
+
+endianness_declaration = ${ ("little_endian_packets" | "big_endian_packets") ~ WHITESPACE }
 
 enum_value = { identifier ~ "=" ~ integer }
 enum_value_list = { enum_value ~ ("," ~ enum_value)* ~ ","? }
@@ -73,7 +87,7 @@ enum_other = { identifier ~ "=" ~ ".." }
 enum_tag = { enum_range | enum_value | enum_other }
 enum_tag_list = { enum_tag ~ ("," ~ enum_tag)* ~ ","? }
 enum_declaration = {
-    "enum" ~ identifier ~ ":" ~ integer ~ "{" ~
+    ENUM ~ identifier ~ ":" ~ integer ~ "{" ~
         enum_tag_list ~
     "}"
 }
@@ -100,7 +114,7 @@ scalar_field = { identifier ~ ":" ~ integer }
 typedef_field = { identifier ~ ":" ~ identifier }
 group_field = { identifier ~ ("{" ~ constraint_list? ~ "}")? }
 
-field = _{
+field_desc = _{
     checksum_field |
     padding_field |
     size_field |
@@ -115,10 +129,11 @@ field = _{
     typedef_field |
     group_field
 }
+field = { field_desc ~ ("if" ~ constraint)? }
 field_list = { field ~ ("," ~ field)* ~ ","? }
 
 packet_declaration = {
-   "packet" ~ identifier ~
+   PACKET ~ identifier ~
         (":" ~ identifier)? ~
            ("(" ~ constraint_list ~ ")")? ~
     "{" ~
@@ -127,7 +142,7 @@ packet_declaration = {
 }
 
 struct_declaration = {
-    "struct" ~ identifier ~
+    STRUCT ~ identifier ~
         (":" ~ identifier)? ~
            ("(" ~ constraint_list ~ ")")? ~
     "{" ~
@@ -136,21 +151,21 @@ struct_declaration = {
 }
 
 group_declaration = {
-    "group" ~ identifier ~ "{" ~ field_list ~ "}"
+    GROUP ~ identifier ~ "{" ~ field_list ~ "}"
 }
 
 checksum_declaration = {
-    "checksum" ~ identifier ~ ":" ~ integer ~ string
+    CHECKSUM ~ identifier ~ ":" ~ integer ~ string
 }
 
 custom_field_declaration = {
-    "custom_field" ~ identifier ~ (":" ~ integer)? ~ string
+    CUSTOM_FIELD ~ identifier ~ (":" ~ integer)? ~ string
 }
 
 test_case = { string }
 test_case_list = _{ test_case ~ ("," ~ test_case)* ~ ","? }
 test_declaration = {
-    "test" ~ identifier ~ "{" ~
+    TEST ~ identifier ~ "{" ~
         test_case_list ~
     "}"
 }
@@ -288,7 +303,7 @@ fn parse_endianness(node: Node<'_>, context: &Context) -> Result<crate::ast::End
     } else {
         Ok(crate::ast::Endianness {
             loc: node.as_loc(context),
-            value: match node.as_str() {
+            value: match node.as_str().trim() {
                 "little_endian_packets" => crate::ast::EndiannessValue::LittleEndian,
                 "big_endian_packets" => crate::ast::EndiannessValue::BigEndian,
                 _ => unreachable!(),
@@ -401,11 +416,15 @@ fn parse_enum_tag_list(
 
 fn parse_field(node: Node<'_>, context: &Context) -> Result<ast::Field, String> {
     let loc = node.as_loc(context);
-    let rule = node.as_rule();
     let mut children = node.children();
+    let desc = children.next().unwrap();
+    let cond = children.next();
+    let rule = desc.as_rule();
+    let mut children = desc.children();
     Ok(crate::ast::Field {
         loc,
         annot: Default::default(),
+        cond: cond.map(|constraint| parse_constraint(constraint, context)).transpose()?,
         desc: match rule {
             Rule::checksum_field => {
                 let field_id = parse_identifier(&mut children)?;
@@ -539,6 +558,7 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
             Rule::endianness_declaration => file.endianness = parse_endianness(node, context)?,
             Rule::checksum_declaration => {
                 let mut children = node.children();
+                expect(&mut children, Rule::CHECKSUM)?;
                 let id = parse_identifier(&mut children)?;
                 let width = parse_integer(&mut children)?;
                 let function = parse_string(&mut children)?;
@@ -549,6 +569,7 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
             }
             Rule::custom_field_declaration => {
                 let mut children = node.children();
+                expect(&mut children, Rule::CUSTOM_FIELD)?;
                 let id = parse_identifier(&mut children)?;
                 let width = parse_integer_opt(&mut children)?;
                 let function = parse_string(&mut children)?;
@@ -559,6 +580,7 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
             }
             Rule::enum_declaration => {
                 let mut children = node.children();
+                expect(&mut children, Rule::ENUM)?;
                 let id = parse_identifier(&mut children)?;
                 let width = parse_integer(&mut children)?;
                 let tags = parse_enum_tag_list(&mut children, context)?;
@@ -569,6 +591,7 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
             }
             Rule::packet_declaration => {
                 let mut children = node.children();
+                expect(&mut children, Rule::PACKET)?;
                 let id = parse_identifier(&mut children)?;
                 let parent_id = parse_identifier_opt(&mut children)?;
                 let constraints = parse_constraint_list_opt(&mut children, context)?;
@@ -580,6 +603,7 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
             }
             Rule::struct_declaration => {
                 let mut children = node.children();
+                expect(&mut children, Rule::STRUCT)?;
                 let id = parse_identifier(&mut children)?;
                 let parent_id = parse_identifier_opt(&mut children)?;
                 let constraints = parse_constraint_list_opt(&mut children, context)?;
@@ -591,6 +615,7 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
             }
             Rule::group_declaration => {
                 let mut children = node.children();
+                expect(&mut children, Rule::GROUP)?;
                 let id = parse_identifier(&mut children)?;
                 let fields = parse_field_list(&mut children, context)?;
                 file.declarations
@@ -611,18 +636,18 @@ fn parse_toplevel(root: Node<'_>, context: &Context) -> Result<ast::File, String
 /// name.
 pub fn parse_inline(
     sources: &mut crate::ast::SourceDatabase,
-    name: String,
+    name: &str,
     source: String,
 ) -> Result<ast::File, Diagnostic<crate::ast::FileId>> {
     let root = PDLParser::parse(Rule::file, &source)
         .map_err(|e| {
             Diagnostic::error()
-                .with_message(format!("failed to parse input file '{}': {}", &name, e))
+                .with_message(format!("failed to parse input file '{}': {}", name, e))
         })?
         .next()
         .unwrap();
     let line_starts: Vec<_> = files::line_starts(&source).collect();
-    let file = sources.add(name, source.clone());
+    let file = sources.add(name.to_owned(), source.clone());
     parse_toplevel(root, &(file, &line_starts)).map_err(|e| Diagnostic::error().with_message(e))
 }
 
@@ -633,10 +658,10 @@ pub fn parse_inline(
 /// message in case of syntax error.
 pub fn parse_file(
     sources: &mut crate::ast::SourceDatabase,
-    name: String,
+    name: &str,
 ) -> Result<ast::File, Diagnostic<crate::ast::FileId>> {
-    let source = std::fs::read_to_string(&name).map_err(|e| {
-        Diagnostic::error().with_message(format!("failed to read input file '{}': {}", &name, e))
+    let source = std::fs::read_to_string(name).map_err(|e| {
+        Diagnostic::error().with_message(format!("failed to read input file '{}': {}", name, e))
     })?;
     parse_inline(sources, name, source)
 }
@@ -650,9 +675,7 @@ mod test {
         // The file starts out with a placeholder little-endian value.
         // This tests that we update it while parsing.
         let mut db = crate::ast::SourceDatabase::new();
-        let file =
-            parse_inline(&mut db, String::from("stdin"), String::from("  big_endian_packets  "))
-                .unwrap();
+        let file = parse_inline(&mut db, "stdin", String::from("  big_endian_packets  ")).unwrap();
         assert_eq!(file.endianness.value, crate::ast::EndiannessValue::BigEndian);
         assert_ne!(file.endianness.loc, crate::ast::SourceRange::default());
     }
@@ -680,5 +703,33 @@ mod test {
 
         assert_eq!(parse_string(&mut pairs).as_deref(), Ok(r#""test""#));
         assert_eq!(pairs.next(), None, "pairs is empty");
+    }
+
+    #[test]
+    fn test_no_whitespace_between_keywords() {
+        // Validate that the parser rejects inputs where whitespaces
+        // are not applied between alphabetical keywords and identifiers.
+        let mut db = crate::ast::SourceDatabase::new();
+        assert!(parse_inline(
+            &mut db,
+            "test",
+            r#"
+            little_endian_packetsstructx{foo:8}
+            "#
+            .to_owned()
+        )
+        .is_err());
+
+        let result = parse_inline(
+            &mut db,
+            "test",
+            r#"
+            little_endian_packets
+            struct x { foo:8 }
+            "#
+            .to_owned(),
+        );
+        println!("{:?}", result);
+        assert!(result.is_ok());
     }
 }
