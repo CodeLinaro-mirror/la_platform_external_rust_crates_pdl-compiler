@@ -11,13 +11,13 @@ third_party {
   }
   url {
     type: ARCHIVE
-    value: "https://static.crates.io/crates/pdl-compiler/pdl-compiler-0.1.6.crate"
+    value: "https://static.crates.io/crates/pdl-compiler/pdl-compiler-0.2.3.crate"
   }
-  version: "0.1.6"
+  version: "0.2.3"
   license_type: NOTICE
   last_upgrade_date {
     year: 2023
-    month: 8
-    day: 12
+    month: 11
+    day: 13
   }
 }

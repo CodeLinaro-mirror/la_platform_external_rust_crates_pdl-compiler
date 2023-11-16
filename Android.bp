@@ -7,7 +7,7 @@ rust_binary_host {
     name: "generate_canonical_tests",
     crate_name: "generate_canonical_tests",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.2.2",
+    cargo_pkg_version: "0.2.3",
     srcs: ["src/bin/generate-canonical-tests.rs"],
     edition: "2021",
     features: [
@@ -35,7 +35,7 @@ rust_library_host {
     name: "libpdl_compiler",
     crate_name: "pdl_compiler",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.2.2",
+    cargo_pkg_version: "0.2.3",
     srcs: ["src/lib.rs"],
     edition: "2021",
     features: [
@@ -62,7 +62,7 @@ rust_binary_host {
     name: "pdlc",
     crate_name: "pdlc",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.2.2",
+    cargo_pkg_version: "0.2.3",
     srcs: ["src/main.rs"],
     edition: "2021",
     features: [
@@ -296,7 +296,6 @@ genrule {
         " --exclude-declaration PartialChild5_B" +
         " --exclude-declaration PartialChild12_A" +
         " --exclude-declaration PartialChild12_B" +
-        " --exclude-declaration Packet_Payload_Field_SizeModifier" +
         " --exclude-declaration Packet_Array_Field_UnsizedElement_SizeModifier" +
         " --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier_" +
         " --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier" +
@@ -321,7 +320,6 @@ genrule {
         " --exclude-declaration Struct_Checksum_Field_FromStart" +
         " --exclude-declaration Struct_Checksum_Field_FromEnd_" +
         " --exclude-declaration Struct_Checksum_Field_FromEnd" +
-        " --exclude-declaration Packet_Payload_Field_SizeModifier" +
         " --exclude-declaration Packet_Array_Field_UnsizedElement_SizeModifier" +
         " --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier_" +
         " --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier" +
