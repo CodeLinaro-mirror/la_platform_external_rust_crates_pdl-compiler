@@ -65,6 +65,7 @@ impl<'a> FieldParser<'a> {
 
     pub fn add(&mut self, field: &'a analyzer_ast::Field) {
         match &field.desc {
+            _ if field.cond.is_some() => self.add_optional_field(field),
             _ if self.scope.is_bitfield(field) => self.add_bit_field(field),
             ast::FieldDesc::Padding { .. } => (),
             ast::FieldDesc::Array { id, width, type_id, size, .. } => self.add_array_field(
@@ -82,6 +83,60 @@ impl<'a> FieldParser<'a> {
             ast::FieldDesc::Body { .. } => self.add_payload_field(None),
             _ => todo!("{field:?}"),
         }
+    }
+
+    fn add_optional_field(&mut self, field: &'a analyzer_ast::Field) {
+        let cond_id = field.cond.as_ref().unwrap().id.to_ident();
+        let cond_value = syn::parse_str::<syn::LitInt>(&format!(
+            "{}",
+            field.cond.as_ref().unwrap().value.unwrap()
+        ))
+        .unwrap();
+
+        self.code.push(
+            match &field.desc {
+                ast::FieldDesc::Scalar { id, width } => {
+                    let id = id.to_ident();
+                    let value = types::get_uint(self.endianness, *width, self.span);
+                    quote! {
+                        let #id = (#cond_id == #cond_value).then(|| #value);
+                    }
+                },
+                ast::FieldDesc::Typedef { id, type_id } =>
+                    match &self.scope.typedef[type_id].desc {
+                        ast::DeclDesc::Enum { width, .. } => {
+                            let name = id;
+                            let type_name = type_id;
+                            let id = id.to_ident();
+                            let type_id = type_id.to_ident();
+                            let decl_id = &self.packet_name;
+                            let value = types::get_uint(self.endianness, *width, self.span);
+                            quote! {
+                                let #id = (#cond_id == #cond_value)
+                                    .then(||
+                                        #type_id::try_from(#value).map_err(|unknown_val| Error::InvalidEnumValueError {
+                                            obj: #decl_id.to_string(),
+                                            field: #name.to_string(),
+                                            value: unknown_val as u64,
+                                            type_: #type_name.to_string(),
+                                        }))
+                                    .transpose()?;
+                            }
+                        }
+                        ast::DeclDesc::Struct { .. } => {
+                            let id = id.to_ident();
+                            let type_id = type_id.to_ident();
+                            let span = self.span;
+                            quote! {
+                                let #id = (#cond_id == #cond_value)
+                                    .then(|| #type_id::parse_inner(&mut #span))
+                                    .transpose()?;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                _ => unreachable!(),
+            })
     }
 
     fn add_bit_field(&mut self, field: &'a analyzer_ast::Field) {
@@ -141,7 +196,8 @@ impl<'a> FieldParser<'a> {
             }
 
             self.code.push(match &field.desc {
-                ast::FieldDesc::Scalar { id, .. } => {
+                ast::FieldDesc::Scalar { id, .. }
+                | ast::FieldDesc::Flag { id, .. } => {
                     let id = id.to_ident();
                     quote! {
                         let #id = #v;
@@ -514,28 +570,8 @@ impl<'a> FieldParser<'a> {
         let payload_size_field = self.decl.payload_size();
         let offset_from_end = self.payload_field_offset_from_end();
 
-        if size_modifier.is_some() {
-            todo!(
-                "Unsupported size modifier for {packet}: {size_modifier:?}",
-                packet = self.packet_name
-            );
-        }
-
         if self.shift != 0 {
-            if payload_size_field.is_some() {
-                panic!("Unexpected payload size for non byte aligned payload");
-            }
-
-            //let rounded_size = self.shift / 8 + if self.shift % 8 == 0 { 0 } else { 1 };
-            //let padding_bits = 8 * rounded_size - self.shift;
-            //let reserved_field =
-            //    ast::Field::Reserved { loc: ast::SourceRange::default(), width: padding_bits };
-            //TODO: self.add_bit_field(&reserved_field); --
-            // reserved_field does not live long enough.
-
-            // TODO: consume span of rounded size
-        } else {
-            // TODO: consume span
+            todo!("Unexpected non byte aligned payload");
         }
 
         if let Some(ast::FieldDesc::Size { field_id, .. }) = &payload_size_field.map(|f| &f.desc) {
@@ -543,6 +579,25 @@ impl<'a> FieldParser<'a> {
             // payload and update the span in case fields are placed
             // after the payload.
             let size_field = size_field_ident(field_id);
+            if let Some(size_modifier) = size_modifier {
+                let size_modifier = proc_macro2::Literal::usize_unsuffixed(
+                    size_modifier.parse::<usize>().expect("failed to parse the size modifier"),
+                );
+                let packet_name = &self.packet_name;
+                // Push code to check that the size is greater than the size
+                // modifier. Required to safely substract the modifier from the
+                // size.
+                self.code.push(quote! {
+                    if #size_field < #size_modifier {
+                        return Err(Error::InvalidLengthError {
+                            obj: #packet_name.to_string(),
+                            wanted: #size_modifier,
+                            got: #size_field,
+                        });
+                    }
+                    let #size_field = #size_field - #size_modifier;
+                });
+            }
             self.check_size(self.span, &quote!(#size_field ));
             self.code.push(quote! {
                 let payload = &#span.get()[..#size_field];
@@ -741,8 +796,7 @@ mod tests {
     /// Panics on parse errors.
     pub fn parse_str(text: &str) -> analyzer_ast::File {
         let mut db = ast::SourceDatabase::new();
-        let file =
-            parse_inline(&mut db, String::from("stdin"), String::from(text)).expect("parse error");
+        let file = parse_inline(&mut db, "stdin", String::from(text)).expect("parse error");
         analyzer::analyze(&file).expect("analyzer error")
     }
 
