@@ -111,6 +111,30 @@ fn generate_packet_size_getter<'a>(
                     }
                 }
             }
+            ast::FieldDesc::Scalar { id, width } => {
+                assert!(field.cond.is_some());
+                let id = id.to_ident();
+                let width = syn::Index::from(*width / 8);
+                quote!(if self.#id.is_some() { #width } else { 0 })
+            }
+            ast::FieldDesc::Typedef { id, type_id, .. } if field.cond.is_some() => {
+                let id = id.to_ident();
+                match &scope.typedef[type_id].desc {
+                    ast::DeclDesc::Enum { width, .. } => {
+                        let width = syn::Index::from(*width / 8);
+                        quote!(if self.#id.is_some() { #width } else { 0 })
+                    }
+                    _ => {
+                        let type_id = type_id.to_ident();
+                        quote! {
+                            self.#id
+                                .as_ref()
+                                .map(#type_id::get_size)
+                                .unwrap_or(0)
+                        }
+                    }
+                }
+            }
             ast::FieldDesc::Typedef { id, .. } => {
                 let id = id.to_ident();
                 quote!(self.#id.get_size())
@@ -259,10 +283,15 @@ fn generate_data_struct(
     let has_children = scope.iter_children(decl).next().is_some();
 
     let struct_name = if is_packet { format_ident!("{id}Data") } else { id.to_ident() };
-    let fields_with_ids = decl.fields().filter(|f| f.id().is_some()).collect::<Vec<_>>();
+    let backed_fields = decl
+        .fields()
+        .filter(|f| f.id().is_some() && !matches!(&f.desc, ast::FieldDesc::Flag { .. }))
+        .collect::<Vec<_>>();
+
     let mut field_names =
-        fields_with_ids.iter().map(|f| f.id().unwrap().to_ident()).collect::<Vec<_>>();
-    let mut field_types = fields_with_ids.iter().map(|f| types::rust_type(f)).collect::<Vec<_>>();
+        backed_fields.iter().map(|f| f.id().unwrap().to_ident()).collect::<Vec<_>>();
+    let mut field_types = backed_fields.iter().map(|f| types::rust_type(f)).collect::<Vec<_>>();
+
     if has_children || has_payload {
         if is_packet {
             field_names.push(format_ident!("child"));
@@ -383,7 +412,10 @@ fn generate_packet_decl(
     let parent_data_child = parent_ids.iter().map(|id| format_ident!("{id}DataChild"));
 
     let all_fields = {
-        let mut fields = scope.iter_fields(decl).filter(|d| d.id().is_some()).collect::<Vec<_>>();
+        let mut fields = scope
+            .iter_fields(decl)
+            .filter(|f| f.id().is_some() && !matches!(&f.desc, ast::FieldDesc::Flag { .. }))
+            .collect::<Vec<_>>();
         fields.sort_by_key(|f| f.id());
         fields
     };
@@ -425,7 +457,11 @@ fn generate_packet_decl(
         let parent_data_child = format_ident!("{parent_id}DataChild");
 
         let named_fields = {
-            let mut names = parent.fields().filter_map(ast::Field::id).collect::<Vec<_>>();
+            let mut names = parent
+                .fields()
+                .filter(|f| !matches!(&f.desc, ast::FieldDesc::Flag { .. }))
+                .filter_map(ast::Field::id)
+                .collect::<Vec<_>>();
             names.sort_unstable();
             names
         };
@@ -985,18 +1021,28 @@ fn generate_decl(
 ///
 /// The code is not formatted, pipe it through `rustfmt` to get
 /// readable source code.
-pub fn generate(sources: &ast::SourceDatabase, file: &analyzer_ast::File) -> String {
+pub fn generate_tokens(
+    sources: &ast::SourceDatabase,
+    file: &analyzer_ast::File,
+) -> proc_macro2::TokenStream {
     let source = sources.get(file.file).expect("could not read source");
     let preamble = preamble::generate(Path::new(source.name()));
 
     let scope = analyzer::Scope::new(file).expect("could not create scope");
     let decls = file.declarations.iter().map(|decl| generate_decl(&scope, file, decl));
-    let code = quote! {
+    quote! {
         #preamble
 
         #(#decls)*
-    };
-    let syntax_tree = syn::parse2(code).expect("Could not parse code");
+    }
+}
+
+/// Generate formatted Rust code from an AST.
+///
+/// The code is not formatted, pipe it through `rustfmt` to get
+/// readable source code.
+pub fn generate(sources: &ast::SourceDatabase, file: &analyzer_ast::File) -> String {
+    let syntax_tree = syn::parse2(generate_tokens(sources, file)).expect("Could not parse code");
     prettyplease::unparse(&syntax_tree)
 }
 
@@ -1017,8 +1063,7 @@ mod tests {
     /// Panics on parse errors.
     pub fn parse_str(text: &str) -> analyzer_ast::File {
         let mut db = ast::SourceDatabase::new();
-        let file =
-            parse_inline(&mut db, String::from("stdin"), String::from(text)).expect("parse error");
+        let file = parse_inline(&mut db, "stdin", String::from(text)).expect("parse error");
         analyzer::analyze(&file).expect("analyzer error")
     }
 
@@ -1083,7 +1128,7 @@ mod tests {
                     let endianness = stringify!($endianness);
                     let code = format!("{endianness}_packets\n{}", $code);
                     let mut db = ast::SourceDatabase::new();
-                    let file = parse_inline(&mut db, String::from("test"), code).unwrap();
+                    let file = parse_inline(&mut db, "test", code).unwrap();
                     let file = analyzer::analyze(&file).unwrap();
                     let actual_code = generate(&db, &file);
                     assert_snapshot_eq(
