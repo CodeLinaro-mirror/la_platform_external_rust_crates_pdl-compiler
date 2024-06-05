@@ -18,7 +18,6 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::ast;
-use crate::parser;
 
 use crate::backends::intermediate::{
     ComputedOffsetId, ComputedValueId, PacketOrStruct, PacketOrStructLength, Schema,
@@ -29,7 +28,7 @@ use super::utils::get_integer_type;
 
 pub fn generate_packet(
     id: &str,
-    fields: &[parser::ast::Field],
+    fields: &[ast::Field],
     parent_id: Option<&str>,
     schema: &Schema,
     curr_schema: &PacketOrStruct,
@@ -55,6 +54,7 @@ pub fn generate_packet(
     let field_getters = fields.iter().map(|field| {
         match &field.desc {
             ast::FieldDesc::Padding { .. }
+            | ast::FieldDesc::Flag { .. }
             | ast::FieldDesc::Reserved { .. }
             | ast::FieldDesc::FixedScalar { .. }
             | ast::FieldDesc::FixedEnum { .. }
@@ -233,6 +233,7 @@ pub fn generate_packet(
         ast::FieldDesc::Checksum { .. } => unimplemented!(),
         ast::FieldDesc::Group { .. } => unreachable!(),
         ast::FieldDesc::Padding { .. }
+        | ast::FieldDesc::Flag { .. }
         | ast::FieldDesc::Size { .. }
         | ast::FieldDesc::Count { .. }
         | ast::FieldDesc::ElementSize { .. }

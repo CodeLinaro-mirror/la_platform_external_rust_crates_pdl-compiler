@@ -66,7 +66,10 @@ class Constraint(Node):
 @dataclass
 class Field(Node):
     parent: Node = field(init=False)
-
+    cond: Optional[Constraint] = field(init=False, default=None)
+    # Backlink to the (optional) optional field referencing
+    # this field as condition.
+    cond_for: Optional['Field'] = field(init=False, default=None)
 
 @node('checksum_field')
 class ChecksumField(Field):
@@ -80,6 +83,12 @@ class PaddingField(Field):
 
 @node('size_field')
 class SizeField(Field):
+    field_id: str
+    width: int
+
+
+@node('elementsize_field')
+class ElementSize(Field):
     field_id: str
     width: int
 
@@ -273,9 +282,17 @@ def convert_(obj: object) -> object:
         loc = obj['loc']
         loc = SourceRange(loc['file'], SourceLocation(**loc['start']), SourceLocation(**loc['end']))
         constructor = constructors_.get(kind)
+        if not constructor:
+            raise Exception(f'Unknown kind {kind}')
         members = {'loc': loc, 'kind': kind}
+        cond = None
         for name, value in obj.items():
-            if name != 'kind' and name != 'loc':
+            if name == 'cond':
+                cond = convert_(value)
+            elif name != 'kind' and name != 'loc':
                 members[name] = convert_(value)
-        return constructor(**members)
+        val = constructor(**members)
+        if cond:
+            val.cond = cond
+        return val
     raise Exception('Unhandled json object type')
