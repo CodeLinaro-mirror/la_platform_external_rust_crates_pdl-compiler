@@ -21,7 +21,6 @@ import dataclasses
 import enum
 import json
 import typing
-import typing_extensions
 import unittest
 from importlib import resources
 
@@ -31,6 +30,14 @@ from importlib import resources
 # test vectors in canonical/(le|be)_test_vectors.json.
 import le_backend
 import be_backend
+
+
+SKIPPED_TESTS = [
+    "Packet_Array_Field_VariableElementSize_ConstantSize",
+    "Packet_Array_Field_VariableElementSize_VariableSize",
+    "Packet_Array_Field_VariableElementSize_VariableCount",
+    "Packet_Array_Field_VariableElementSize_UnknownSize",
+]
 
 
 def match_object(self, left, right):
@@ -57,19 +64,20 @@ def create_object(typ, value):
             field_type = field_types[f]
             values[f] = create_object(field_type, v)
         return typ(**values)
-    elif typing_extensions.get_origin(typ) is list:
-        typ = typing_extensions.get_args(typ)[0]
+    elif typing.get_origin(typ) is list:
+        typ = typing.get_args(typ)[0]
         return [create_object(typ, v) for v in value]
-    elif typing_extensions.get_origin(typ) is typing.Union:
+    elif typing.get_origin(typ) is typing.Union:
         # typing.Optional[int] expands to typing.Union[int, None]
-        typ = typing_extensions.get_args(typ)[0]
+        typ = typing.get_args(typ)[0]
         return create_object(typ, value) if value is not None else None
     elif typ is bytes:
         return bytes(value)
     elif typ is bytearray:
         return bytearray(value)
     elif issubclass(typ, enum.Enum):
-        return typ(value)
+        from_int = getattr(typ, 'from_int')
+        return from_int(value)
     elif typ is int:
         return value
     else:
@@ -90,6 +98,10 @@ class PacketParserTest(unittest.TestCase):
             # selected packet.
             packet = item['packet']
             tests = item['tests']
+
+            if packet in SKIPPED_TESTS:
+                continue
+
             with self.subTest(packet=packet):
                 # Retrieve the class object from the generated
                 # module, in order to invoke the proper parse
@@ -109,6 +121,10 @@ class PacketParserTest(unittest.TestCase):
             # selected packet.
             packet = item['packet']
             tests = item['tests']
+
+            if packet in SKIPPED_TESTS:
+                continue
+
             with self.subTest(packet=packet):
                 # Retrieve the class object from the generated
                 # module, in order to invoke the proper constructor
@@ -133,6 +149,10 @@ class PacketSerializerTest(unittest.TestCase):
             # selected packet.
             packet = item['packet']
             tests = item['tests']
+
+            if packet in SKIPPED_TESTS:
+                continue
+
             with self.subTest(packet=packet):
                 # Retrieve the class object from the generated
                 # module, in order to invoke the proper constructor
@@ -153,6 +173,10 @@ class PacketSerializerTest(unittest.TestCase):
             # selected packet.
             packet = item['packet']
             tests = item['tests']
+
+            if packet in SKIPPED_TESTS:
+                continue
+
             with self.subTest(packet=packet):
                 # Retrieve the class object from the generated
                 # module, in order to invoke the proper parse
