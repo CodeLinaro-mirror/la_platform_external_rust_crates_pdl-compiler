@@ -37,7 +37,14 @@ cargo run --bin pdlc -- \
     --exclude-declaration Packet_Array_Field_UnsizedElement_SizeModifier \
     --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier_ \
     --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier \
+    --exclude-declaration Packet_Array_ElementSize_UnsizedCustomField \
+    --exclude-declaration Packet_Array_ElementSize_SizedCustomField \
     > "$OUT_DIR/canonical_test/src/le_backend.rs"
+cargo run --bin pdlc -- \
+    tests/canonical/le_test_vectors.json \
+    --output-format rust \
+    --tests \
+    >> "$OUT_DIR/canonical_test/src/le_backend.rs"
 cargo run --bin pdlc -- \
     "$OUT_DIR/be_test_file.pdl" \
     --output-format rust \
@@ -55,20 +62,18 @@ cargo run --bin pdlc -- \
     --exclude-declaration Packet_Array_Field_UnsizedElement_SizeModifier \
     --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier_ \
     --exclude-declaration Struct_Array_Field_UnsizedElement_SizeModifier \
+    --exclude-declaration Packet_Array_ElementSize_UnsizedCustomField \
+    --exclude-declaration Packet_Array_ElementSize_SizedCustomField \
     > "$OUT_DIR/canonical_test/src/be_backend.rs"
-cargo run --bin generate-canonical-tests -- \
-    tests/canonical/le_test_vectors.json "crate::le_backend" \
-    > "$OUT_DIR/canonical_test/src/le_backend_tests.rs"
-cargo run --bin generate-canonical-tests -- \
-    tests/canonical/be_test_vectors.json "crate::be_backend" \
-    > "$OUT_DIR/canonical_test/src/be_backend_tests.rs"
-
+cargo run --bin pdlc -- \
+    tests/canonical/be_test_vectors.json \
+    --output-format rust \
+    --tests \
+    >> "$OUT_DIR/canonical_test/src/be_backend.rs"
 
 cat <<EOT > "$OUT_DIR/canonical_test/src/lib.rs"
 mod le_backend;
-mod le_backend_tests;
 mod be_backend;
-mod be_backend_tests;
 EOT
 
 cat <<EOT > "$OUT_DIR/canonical_test/Cargo.toml"
