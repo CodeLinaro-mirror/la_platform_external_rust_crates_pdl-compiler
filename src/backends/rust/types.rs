@@ -14,9 +14,8 @@
 
 //! Utility functions for dealing with Rust integer types.
 
-use crate::analyzer::ast as analyzer_ast;
+use crate::ast;
 use crate::backends::rust::ToIdent;
-use crate::{analyzer, ast};
 use quote::{format_ident, quote};
 
 /// A Rust integer type such as `u8`.
@@ -49,11 +48,19 @@ impl quote::ToTokens for Integer {
     }
 }
 
-pub fn rust_type(field: &analyzer_ast::Field) -> proc_macro2::TokenStream {
+pub fn rust_type(field: &ast::Field) -> proc_macro2::TokenStream {
     match &field.desc {
+        ast::FieldDesc::Scalar { width, .. } if field.cond.is_some() => {
+            let field_type = Integer::new(*width);
+            quote!(Option<#field_type>)
+        }
         ast::FieldDesc::Scalar { width, .. } => {
             let field_type = Integer::new(*width);
             quote!(#field_type)
+        }
+        ast::FieldDesc::Typedef { type_id, .. } if field.cond.is_some() => {
+            let field_type = type_id.to_ident();
+            quote!(Option<#field_type>)
         }
         ast::FieldDesc::Typedef { type_id, .. } => {
             let field_type = type_id.to_ident();
@@ -82,23 +89,6 @@ pub fn rust_type(field: &analyzer_ast::Field) -> proc_macro2::TokenStream {
     }
 }
 
-pub fn rust_borrow(
-    field: &analyzer_ast::Field,
-    scope: &analyzer::Scope<'_>,
-) -> proc_macro2::TokenStream {
-    match &field.desc {
-        ast::FieldDesc::Scalar { .. } => quote!(),
-        ast::FieldDesc::Typedef { type_id, .. } => match &scope.typedef[type_id].desc {
-            ast::DeclDesc::Enum { .. } => quote!(),
-            ast::DeclDesc::Struct { .. } => quote!(&),
-            ast::DeclDesc::CustomField { .. } => quote!(),
-            desc => unreachable!("unexpected declaration: {desc:?}"),
-        },
-        ast::FieldDesc::Array { .. } => quote!(&),
-        _ => todo!(),
-    }
-}
-
 /// Suffix for `Buf::get_*` and `BufMut::put_*` methods when reading a
 /// value with the given `width`.
 fn endianness_suffix(endianness: ast::EndiannessValue, width: usize) -> &'static str {
@@ -123,14 +113,14 @@ pub fn get_uint(
     if value_type.width == width {
         let get_u = format_ident!("get_u{}{}", value_type.width, suffix);
         quote! {
-            #span.get_mut().#get_u()
+            #span.#get_u()
         }
     } else {
         let get_uint = format_ident!("get_uint{}", suffix);
         let value_nbytes = proc_macro2::Literal::usize_unsuffixed(width / 8);
         let cast = (value_type.width < 64).then(|| quote!(as #value_type));
         quote! {
-            #span.get_mut().#get_uint(#value_nbytes) #cast
+            #span.#get_uint(#value_nbytes) #cast
         }
     }
 }

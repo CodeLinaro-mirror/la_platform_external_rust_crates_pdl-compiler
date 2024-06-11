@@ -26,6 +26,10 @@ struct UnsizedStruct {
     array: 8[],
 }
 
+struct UnknownSizeStruct {
+    array: 8[],
+}
+
 group ScalarGroup {
     a: 16
 }
@@ -360,6 +364,60 @@ packet Packet_Array_Field_UnsizedElement_VariableCount_Padded {
     _count_(array) : 8,
     array: UnsizedStruct[],
     _padding_ [16],
+}
+
+packet Packet_Array_Field_VariableElementSize_ConstantSize {
+    _elementsize_(array): 4,
+    _reserved_: 4,
+    array: UnknownSizeStruct[4],
+}
+
+packet Packet_Array_Field_VariableElementSize_VariableSize {
+    _size_(array) : 4,
+    _reserved_: 4,
+    _elementsize_(array): 4,
+    _reserved_: 4,
+    array: UnknownSizeStruct[],
+    tail: 8[],
+}
+
+packet Packet_Array_Field_VariableElementSize_VariableCount {
+    _count_(array) : 4,
+    _reserved_: 4,
+    _elementsize_(array): 4,
+    _reserved_: 4,
+    array: UnknownSizeStruct[],
+    tail: 8[],
+}
+
+packet Packet_Array_Field_VariableElementSize_UnknownSize {
+    _elementsize_(array): 4,
+    _reserved_: 4,
+    array: UnknownSizeStruct[],
+}
+
+packet Packet_Optional_Scalar_Field {
+    c0: 1,
+    c1: 1,
+    _reserved_: 6,
+    a: 24 if c0 = 0,
+    b: 32 if c1 = 1,
+}
+
+packet Packet_Optional_Enum_Field {
+    c0: 1,
+    c1: 1,
+    _reserved_: 6,
+    a: Enum16 if c0 = 0,
+    b: Enum16 if c1 = 1,
+}
+
+packet Packet_Optional_Struct_Field {
+    c0: 1,
+    c1: 1,
+    _reserved_: 6,
+    a: SizedStruct if c0 = 0,
+    b: UnsizedStruct if c1 = 1,
 }
 
 // Packet inheritance
@@ -777,4 +835,138 @@ struct Struct_Array_Field_UnsizedElement_VariableCount_Padded_ {
 }
 packet Struct_Array_Field_UnsizedElement_VariableCount_Padded {
     s: Struct_Array_Field_UnsizedElement_VariableCount_Padded_,
+}
+
+struct Struct_Optional_Scalar_Field_ {
+    c0: 1,
+    c1: 1,
+    _reserved_: 6,
+    a: 24 if c0 = 0,
+    b: 32 if c1 = 1,
+}
+
+packet Struct_Optional_Scalar_Field {
+    s: Struct_Optional_Scalar_Field_,
+}
+
+struct Struct_Optional_Enum_Field_ {
+    c0: 1,
+    c1: 1,
+    _reserved_: 6,
+    a: Enum16 if c0 = 0,
+    b: Enum16 if c1 = 1,
+}
+
+packet Struct_Optional_Enum_Field {
+    s: Struct_Optional_Enum_Field_,
+}
+
+struct Struct_Optional_Struct_Field_ {
+    c0: 1,
+    c1: 1,
+    _reserved_: 6,
+    a: SizedStruct if c0 = 0,
+    b: UnsizedStruct if c1 = 1,
+}
+
+packet Struct_Optional_Struct_Field {
+    s: Struct_Optional_Struct_Field_,
+}
+
+// Enum declarations
+//
+// Test enum declarations with exhaustive configurations for the
+// following criterias:
+//
+//  1. truncated: is the enum width a multiple of 8 or not ?
+//     this characteristic has an impact for some language generators
+//  2. complete: does the enum define all possible values ?
+//  3. open: does the enum allow for unknown or undefined values ?
+//  4. with range: does the enum use a tag range declarations ?
+
+enum Enum_Incomplete_Truncated_Closed_ : 3 {
+    A = 0,
+    B = 1,
+}
+
+packet Enum_Incomplete_Truncated_Closed {
+    e: Enum_Incomplete_Truncated_Closed_,
+    _reserved_ : 5,
+}
+
+enum Enum_Incomplete_Truncated_Open_ : 3 {
+    A = 0,
+    B = 1,
+    UNKNOWN = ..
+}
+
+packet Enum_Incomplete_Truncated_Open {
+    e: Enum_Incomplete_Truncated_Open_,
+    _reserved_ : 5,
+}
+
+enum Enum_Incomplete_Truncated_Closed_WithRange_ : 3 {
+    A = 0,
+    B = 1..6 {
+        X = 1,
+        Y = 2,
+    }
+}
+
+packet Enum_Incomplete_Truncated_Closed_WithRange {
+    e: Enum_Incomplete_Truncated_Closed_WithRange_,
+    _reserved_ : 5,
+}
+
+enum Enum_Incomplete_Truncated_Open_WithRange_ : 3 {
+    A = 0,
+    B = 1..6 {
+        X = 1,
+        Y = 2,
+    },
+    UNKNOWN = ..
+}
+
+packet Enum_Incomplete_Truncated_Open_WithRange {
+    e: Enum_Incomplete_Truncated_Open_WithRange_,
+    _reserved_ : 5,
+}
+
+enum Enum_Complete_Truncated_ : 3 {
+    A = 0,
+    B = 1,
+    C = 2,
+    D = 3,
+    E = 4,
+    F = 5,
+    G = 6,
+    H = 7,
+}
+
+packet Enum_Complete_Truncated {
+    e: Enum_Complete_Truncated_,
+    _reserved_ : 5,
+}
+
+enum Enum_Complete_Truncated_WithRange_ : 3 {
+    A = 0,
+    B = 1..7 {
+        X = 1,
+        Y = 2,
+    }
+}
+
+packet Enum_Complete_Truncated_WithRange {
+    e: Enum_Complete_Truncated_WithRange_,
+    _reserved_ : 5,
+}
+
+enum Enum_Complete_WithRange_ : 8 {
+    A = 0,
+    B = 1,
+    C = 2..255,
+}
+
+packet Enum_Complete_WithRange {
+    e: Enum_Complete_WithRange_,
 }
