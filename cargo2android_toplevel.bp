@@ -60,6 +60,7 @@ filegroup {
 
 rust_test_host {
     name: "pdl_tests",
+    host_cross_supported: false,
     srcs: ["src/main.rs"],
     rustlibs: [
         "libargh",
