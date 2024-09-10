@@ -139,7 +139,7 @@ impl Encoder {
         });
 
         match schema.decl_size(decl.key) {
-            analyzer::Size::Static(s) => self.packet_size.constant += s,
+            analyzer::Size::Static(s) => self.packet_size.constant += s / 8,
             _ => self.packet_size.variable.push(quote! { self.#id.encoded_len() }),
         }
     }
@@ -539,9 +539,10 @@ impl Encoder {
         };
 
         let array_size = match element_width {
+            Some(8) => quote! { self.#id.len() },
             Some(element_width) => {
                 let element_size = proc_macro2::Literal::usize_unsuffixed(element_width / 8);
-                quote! { self.#id.len() * #element_size }
+                quote! { (self.#id.len() * #element_size) }
             }
             _ => {
                 quote! {
@@ -578,7 +579,11 @@ impl Encoder {
             }
         });
 
-        self.packet_size.variable.push(array_size)
+        if let Some(padding_size) = padding_size {
+            self.packet_size.constant += padding_size / 8;
+        } else {
+            self.packet_size.variable.push(array_size);
+        }
     }
 
     fn encode_field(
